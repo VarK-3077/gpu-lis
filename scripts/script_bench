@@ -1,0 +1,52 @@
+#!/bin/bash
+#SBATCH --job-name=varshith_gpulis_bench
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --gres=gpu:1
+#SBATCH --output=output_bench.log
+#SBATCH --error=error_bench.log
+#SBATCH --account=dlcv2025
+
+set -euo pipefail
+
+module load cuda 2>/dev/null || true
+export PATH=/usr/local/cuda/bin:${PATH:-}
+export LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}
+NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
+
+cd "$HOME/gpu-lis"
+
+nvidia-smi || true
+"$NVCC" --version | head -4
+
+# Build
+make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" clean
+make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" -j
+
+BIN=./bench_lis
+REPS=${REPS:-5}
+TAU=${TAU:-4096}
+CSV=${CSV:-results.csv}
+
+echo "n,pattern,k,ms_seq,ms_gpu,ms_gpu_nofb,speedup,rounds_gpu,n_fb,ms_h2d,ms_fb,verify" > "$CSV"
+
+# Correctness sanity check at small n before the big sweep.
+"$BIN" -n 10000 -p random   -r 3 --verify
+"$BIN" -n 10000 -p reverse  -r 3 --verify
+"$BIN" -n 10000 -p near     -r 3 --verify
+"$BIN" -n 10000 -p range -k 100 -r 3 --verify
+
+# Main sweep.
+for n in 10000 100000 1000000 10000000 100000000; do
+    for p in random reverse sorted near; do
+        OMP_NUM_THREADS=32 "$BIN" -n "$n" -p "$p" -r "$REPS" --tau "$TAU" --csv >> "$CSV"
+    done
+    for kfrac in 10 100 1000 10000; do
+        k=$(( n < kfrac ? n : kfrac ))
+        OMP_NUM_THREADS=32 "$BIN" -n "$n" -p range -k "$k" -r "$REPS" --tau "$TAU" --csv >> "$CSV"
+    done
+done
+
+echo "--- results.csv ---"
+cat "$CSV"
