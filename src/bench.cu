@@ -7,8 +7,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace lis;
@@ -68,6 +71,67 @@ static std::vector<val_t> gen_input(size_t n, Pattern p, int k_target,
     return a;
 }
 
+struct VebResult {
+    bool   ok    = false;
+    double ms    = 0.0;
+    rank_t k     = 0;
+};
+
+// Writes input (one integer per line) to a temp file, runs the vEB parallel-LIS
+// binary on it, parses "<ans>\t<time_sec>\t..." from its stdout.
+static VebResult run_veb(const std::vector<val_t>& input,
+                         const std::string& veb_bin, int repeats,
+                         const std::string& tmpdir) {
+    VebResult r{};
+    if (veb_bin.empty()) return r;
+
+    char path[512];
+    std::snprintf(path, sizeof(path), "%s/lis_input_%d.txt",
+                  tmpdir.c_str(), (int)getpid());
+    {
+        std::ofstream ofs(path);
+        if (!ofs) {
+            std::fprintf(stderr, "could not write temp input %s\n", path);
+            return r;
+        }
+        for (val_t v : input) ofs << (long long)v << "\n";
+    }
+
+    char cmd[1024];
+    std::snprintf(cmd, sizeof(cmd),
+                  "%s -i %s -a %zu -r %d 2>/dev/null",
+                  veb_bin.c_str(), path, input.size(), repeats);
+    FILE* fp = popen(cmd, "r");
+    if (!fp) {
+        std::fprintf(stderr, "popen failed for veb binary\n");
+        std::remove(path);
+        return r;
+    }
+    char buf[1024];
+    std::string out;
+    while (std::fgets(buf, sizeof(buf), fp)) out += buf;
+    int rc = pclose(fp);
+    std::remove(path);
+
+    if (rc != 0) {
+        std::fprintf(stderr, "veb binary exited %d\n", rc);
+        return r;
+    }
+    // Parallel unweighted output: "<ans>\t<total_time>\t<find_pivot>\t<build_tree>"
+    // Time from their `timer::get_total()` is reported in seconds.
+    std::istringstream iss(out);
+    long long ans = 0;
+    double    t   = 0.0;
+    if (!(iss >> ans >> t)) {
+        std::fprintf(stderr, "unparseable veb output: [%s]\n", out.c_str());
+        return r;
+    }
+    r.ok = true;
+    r.k  = (rank_t)ans;
+    r.ms = t * 1000.0;
+    return r;
+}
+
 static bool verify(const std::vector<val_t>&  input,
                    const std::vector<rank_t>& dp_got) {
     std::vector<rank_t> ref(input.size());
@@ -110,26 +174,6 @@ static RunResult time_gpu(const std::vector<val_t>& input,
     return r;
 }
 
-static double time_seq(const std::vector<val_t>& input, int repeats,
-                       std::vector<rank_t>& dp_out, rank_t& k_out) {
-    dp_out.assign(input.size(), 0);
-    double best = 1e300;
-    for (int i = 0; i < repeats; ++i) {
-        std::vector<rank_t> tmp(input.size());
-        auto t0 = std::chrono::high_resolution_clock::now();
-        rank_t k = compute_lis_seq(input.data(), input.size(), tmp.data());
-        auto t1 = std::chrono::high_resolution_clock::now();
-        double ms =
-            std::chrono::duration<double, std::milli>(t1 - t0).count();
-        if (ms < best) {
-            best  = ms;
-            k_out = k;
-            dp_out.swap(tmp);
-        }
-    }
-    return best;
-}
-
 static void usage(const char* prog) {
     std::printf(
         "Usage: %s [options]\n"
@@ -143,6 +187,8 @@ static void usage(const char* prog) {
         "  --thin N        thin-round fallback threshold (default 0 = off)\n"
         "  --no-fallback   disable CPU fallback\n"
         "  --verify        verify against sequential\n"
+        "  --veb-bin PATH  path to nLogn-LIS/weighted_lis binary for comparison\n"
+        "  --tmpdir DIR    where to write temp input files (default /tmp)\n"
         "  -v / -vv        verbose output\n"
         "  --csv           print single-line CSV\n",
         prog);
@@ -153,11 +199,13 @@ int main(int argc, char** argv) {
     Pattern  p          = Pattern::Random;
     int      k_target   = 0;
     uint64_t seed       = 42;
-    int      repeats    = 3;
-    int      verbose    = 0;
-    bool     do_verify  = false;
-    bool     csv        = false;
-    GpuOptions opt;
+    int         repeats    = 3;
+    int         verbose    = 0;
+    bool        do_verify  = false;
+    bool        csv        = false;
+    std::string veb_bin;
+    std::string tmpdir     = "/tmp";
+    GpuOptions  opt;
 
     for (int i = 1; i < argc; ++i) {
         std::string s = argv[i];
@@ -186,16 +234,14 @@ int main(int argc, char** argv) {
         else if (s == "-v")            verbose = 1;
         else if (s == "-vv")           verbose = 2;
         else if (s == "--csv")         csv = true;
+        else if (s == "--veb-bin" && i + 1 < argc) veb_bin = argv[++i];
+        else if (s == "--tmpdir"  && i + 1 < argc) tmpdir  = argv[++i];
         else if (s == "-h" || s == "--help") { usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown arg: %s\n", s.c_str()); return 1; }
     }
     opt.verbose = verbose;
 
     auto input = gen_input(n, p, k_target, seed);
-
-    std::vector<rank_t> dp_seq;
-    rank_t              k_seq = 0;
-    double ms_seq = time_seq(input, repeats, dp_seq, k_seq);
 
     std::vector<rank_t> dp_gpu;
     RunResult           rg = time_gpu(input, opt, repeats, dp_gpu);
@@ -208,20 +254,29 @@ int main(int argc, char** argv) {
     bool ok = true;
     if (do_verify) ok = verify(input, dp_gpu) && verify(input, dp_gpu_nofb);
 
+    VebResult veb = run_veb(input, veb_bin, repeats, tmpdir);
+    bool k_match  = !veb.ok || (veb.k == rg.k);
+    if (veb.ok && !k_match) {
+        std::fprintf(stderr,
+                     "WARN: vEB k=%d does not match GPU k=%d for n=%zu p=%s\n",
+                     veb.k, rg.k, n, pname(p));
+    }
+
     if (csv) {
-        // n,pattern,k,ms_seq,ms_gpu,ms_gpu_nofb,speedup_vs_seq,rounds_gpu,n_fallback,ms_h2d,ms_fallback,verify
+        // n,pattern,k,ms_gpu,ms_gpu_nofb,ms_veb,sp_vs_veb,rounds_gpu,n_fb,ms_h2d,ms_fb,verify
+        double sp_veb = (veb.ok && rg.ms_best > 0) ? (veb.ms / rg.ms_best) : 0.0;
         std::printf(
             "%zu,%s,%d,%.4f,%.4f,%.4f,%.3f,%d,%zu,%.4f,%.4f,%s\n",
-            n, pname(p), rg.k, ms_seq, rg.ms_best, rg_nofb.ms_best,
-            ms_seq / rg.ms_best, rg.st_best.rounds_on_gpu,
-            rg.st_best.n_fallback, rg.st_best.ms_h2d, rg.st_best.ms_fallback,
-            do_verify ? (ok ? "ok" : "FAIL") : "-");
-        return ok ? 0 : 2;
+            n, pname(p), rg.k, rg.ms_best, rg_nofb.ms_best,
+            veb.ok ? veb.ms : -1.0, sp_veb,
+            rg.st_best.rounds_on_gpu, rg.st_best.n_fallback,
+            rg.st_best.ms_h2d, rg.st_best.ms_fallback,
+            do_verify ? (ok ? "ok" : "FAIL") : (k_match ? "-" : "k_mismatch"));
+        return (ok && k_match) ? 0 : 2;
     }
 
     std::printf("n=%zu  pattern=%s  k=%d  (seed=%llu)\n", n, pname(p), rg.k,
                 (unsigned long long)seed);
-    std::printf("  seq         : %8.3f ms\n", ms_seq);
     std::printf("  gpu+fb      : %8.3f ms  (h2d=%.3f gpu=%.3f fb=%.3f d2h=%.3f"
                 "  rounds_gpu=%d  n_fb=%zu)\n",
                 rg.ms_best, rg.st_best.ms_h2d, rg.st_best.ms_gpu,
@@ -230,10 +285,17 @@ int main(int argc, char** argv) {
     std::printf("  gpu no-fb   : %8.3f ms  (gpu=%.3f  rounds_gpu=%d)\n",
                 rg_nofb.ms_best, rg_nofb.st_best.ms_gpu,
                 rg_nofb.st_best.rounds_on_gpu);
-    std::printf("  speedup     : %.2fx (gpu+fb)   %.2fx (gpu no-fb)\n",
-                ms_seq / rg.ms_best, ms_seq / rg_nofb.ms_best);
+    if (veb.ok) {
+        std::printf("  veb (cpu)   : %8.3f ms  (k=%d)\n", veb.ms, veb.k);
+        std::printf("  speedup     : veb/gpu = %.2fx\n",
+                    veb.ms / rg.ms_best);
+    } else {
+        std::printf("  (no vEB baseline — pass --veb-bin to compare)\n");
+    }
     if (do_verify)
         std::printf("  verify      : %s\n", ok ? "OK" : "FAIL");
+    if (!k_match)
+        std::printf("  NOTE        : vEB and GPU disagree on k\n");
 
-    return ok ? 0 : 2;
+    return (ok && k_match) ? 0 : 2;
 }

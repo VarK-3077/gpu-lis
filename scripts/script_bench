@@ -19,32 +19,47 @@ cd "$HOME/gpu-lis"
 
 nvidia-smi || true
 "$NVCC" --version | head -4
+g++ --version | head -1
 
-# Build
+# --- Build our GPU bench ---
 make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" clean
 make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" -j
+
+# --- Build the vEB (nLogn-LIS) binary ---
+VEB_DIR="$HOME/gpu-lis/nLogn-LIS"
+VEB_BIN="$VEB_DIR/weighted_lis"
+pushd "$VEB_DIR" >/dev/null
+make clean || true
+make
+popd >/dev/null
+test -x "$VEB_BIN" || { echo "vEB binary not found at $VEB_BIN" >&2; exit 1; }
 
 BIN=./bench_lis
 REPS=${REPS:-5}
 TAU=${TAU:-4096}
 CSV=${CSV:-results.csv}
+TMPDIR=${TMPDIR:-/tmp}
 
-echo "n,pattern,k,ms_seq,ms_gpu,ms_gpu_nofb,speedup,rounds_gpu,n_fb,ms_h2d,ms_fb,verify" > "$CSV"
+echo "n,pattern,k,ms_gpu,ms_gpu_nofb,ms_veb,sp_vs_veb,rounds_gpu,n_fb,ms_h2d,ms_fb,verify" > "$CSV"
 
-# Correctness sanity check at small n before the big sweep.
-"$BIN" -n 10000 -p random   -r 3 --verify
-"$BIN" -n 10000 -p reverse  -r 3 --verify
-"$BIN" -n 10000 -p near     -r 3 --verify
-"$BIN" -n 10000 -p range -k 100 -r 3 --verify
+# Correctness sanity at small n.
+OMP_NUM_THREADS=32 "$BIN" -n 10000 -p random   -r 3 --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
+OMP_NUM_THREADS=32 "$BIN" -n 10000 -p reverse  -r 3 --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
+OMP_NUM_THREADS=32 "$BIN" -n 10000 -p near     -r 3 --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
+OMP_NUM_THREADS=32 "$BIN" -n 10000 -p range -k 100 -r 3 --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
 
-# Main sweep.
+# Main sweep. Skip n=1e8 for "sorted" / "near" (CPU baseline is too slow to be useful).
 for n in 10000 100000 1000000 10000000 100000000; do
     for p in random reverse sorted near; do
-        OMP_NUM_THREADS=32 "$BIN" -n "$n" -p "$p" -r "$REPS" --tau "$TAU" --csv >> "$CSV"
+        OMP_NUM_THREADS=32 "$BIN" -n "$n" -p "$p" -r "$REPS" \
+            --tau "$TAU" --csv \
+            --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR" >> "$CSV"
     done
     for kfrac in 10 100 1000 10000; do
         k=$(( n < kfrac ? n : kfrac ))
-        OMP_NUM_THREADS=32 "$BIN" -n "$n" -p range -k "$k" -r "$REPS" --tau "$TAU" --csv >> "$CSV"
+        OMP_NUM_THREADS=32 "$BIN" -n "$n" -p range -k "$k" -r "$REPS" \
+            --tau "$TAU" --csv \
+            --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR" >> "$CSV"
     done
 done
 
