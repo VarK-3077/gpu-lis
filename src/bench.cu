@@ -184,7 +184,8 @@ static void usage(const char* prog) {
         "  -s SEED         RNG seed (default 42)\n"
         "  -r REPS         repetitions, best time reported (default 3)\n"
         "  --tau N         absolute fallback threshold (default 4096)\n"
-        "  --thin N        thin-round fallback threshold (default 0 = off)\n"
+        "  --thin N        rolling-window mean-removed threshold (default 256)\n"
+        "  --window N      rolling-window size (default 4)\n"
         "  --no-fallback   disable CPU fallback\n"
         "  --verify        verify against sequential\n"
         "  --veb-bin PATH  path to nLogn-LIS/weighted_lis binary for comparison\n"
@@ -229,6 +230,8 @@ int main(int argc, char** argv) {
             opt.fallback_tau_abs = std::atoi(argv[++i]);
         else if (s == "--thin" && i + 1 < argc)
             opt.fallback_tau_thin = std::atoi(argv[++i]);
+        else if (s == "--window" && i + 1 < argc)
+            opt.fallback_window = std::atoi(argv[++i]);
         else if (s == "--no-fallback") opt.enable_fallback = false;
         else if (s == "--verify")      do_verify = true;
         else if (s == "-v")            verbose = 1;
@@ -246,13 +249,23 @@ int main(int argc, char** argv) {
     std::vector<rank_t> dp_gpu;
     RunResult           rg = time_gpu(input, opt, repeats, dp_gpu);
 
+    // Only run the no-fallback variant if the fallback-enabled run didn't
+    // trigger a fallback. If fallback fired, the no-fallback variant would
+    // grind through O(n^2) rounds on sorted / nearly-sorted inputs and hang.
     GpuOptions opt_nofb = opt;
     opt_nofb.enable_fallback = false;
     std::vector<rank_t> dp_gpu_nofb;
-    RunResult           rg_nofb = time_gpu(input, opt_nofb, repeats, dp_gpu_nofb);
+    RunResult           rg_nofb{};
+    bool                ran_nofb = (rg.st_best.n_fallback == 0);
+    if (ran_nofb) {
+        rg_nofb = time_gpu(input, opt_nofb, repeats, dp_gpu_nofb);
+    }
 
     bool ok = true;
-    if (do_verify) ok = verify(input, dp_gpu) && verify(input, dp_gpu_nofb);
+    if (do_verify) {
+        ok = verify(input, dp_gpu);
+        if (ran_nofb) ok = ok && verify(input, dp_gpu_nofb);
+    }
 
     VebResult veb = run_veb(input, veb_bin, repeats, tmpdir);
     bool k_match  = !veb.ok || (veb.k == rg.k);
@@ -267,7 +280,8 @@ int main(int argc, char** argv) {
         double sp_veb = (veb.ok && rg.ms_best > 0) ? (veb.ms / rg.ms_best) : 0.0;
         std::printf(
             "%zu,%s,%d,%.4f,%.4f,%.4f,%.3f,%d,%zu,%.4f,%.4f,%s\n",
-            n, pname(p), rg.k, rg.ms_best, rg_nofb.ms_best,
+            n, pname(p), rg.k, rg.ms_best,
+            ran_nofb ? rg_nofb.ms_best : -1.0,
             veb.ok ? veb.ms : -1.0, sp_veb,
             rg.st_best.rounds_on_gpu, rg.st_best.n_fallback,
             rg.st_best.ms_h2d, rg.st_best.ms_fallback,
@@ -282,9 +296,13 @@ int main(int argc, char** argv) {
                 rg.ms_best, rg.st_best.ms_h2d, rg.st_best.ms_gpu,
                 rg.st_best.ms_fallback, rg.st_best.ms_d2h,
                 rg.st_best.rounds_on_gpu, rg.st_best.n_fallback);
-    std::printf("  gpu no-fb   : %8.3f ms  (gpu=%.3f  rounds_gpu=%d)\n",
-                rg_nofb.ms_best, rg_nofb.st_best.ms_gpu,
-                rg_nofb.st_best.rounds_on_gpu);
+    if (ran_nofb) {
+        std::printf("  gpu no-fb   : %8.3f ms  (gpu=%.3f  rounds_gpu=%d)\n",
+                    rg_nofb.ms_best, rg_nofb.st_best.ms_gpu,
+                    rg_nofb.st_best.rounds_on_gpu);
+    } else {
+        std::printf("  gpu no-fb   : skipped (fallback triggered — would be O(n^2))\n");
+    }
     if (veb.ok) {
         std::printf("  veb (cpu)   : %8.3f ms  (k=%d)\n", veb.ms, veb.k);
         std::printf("  speedup     : veb/gpu = %.2fx\n",

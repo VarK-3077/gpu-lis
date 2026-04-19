@@ -130,6 +130,16 @@ rank_t compute_lis_gpu(const val_t* input, size_t n, rank_t* dp_out,
     rank_t round    = 0;
     bool   fallback = false;
 
+    // Rolling window of the last W rounds' removed-element counts (`m_r`).
+    // We fall back once the window is full AND its mean drops below
+    // `fallback_tau_thin`. Single-round noise (one tiny round followed by a
+    // big one) does not trigger.
+    const int window_size = opt.fallback_window > 0 ? opt.fallback_window : 0;
+    std::vector<int> window(window_size, 0);
+    long long        window_sum      = 0;
+    int              window_filled   = 0;
+    int              window_wi       = 0;
+
     while (n_active > 0) {
         if (opt.enable_fallback &&
             static_cast<int>(n_active) <= opt.fallback_tau_abs) {
@@ -177,10 +187,24 @@ rank_t compute_lis_gpu(const val_t* input, size_t n, rank_t* dp_out,
         std::swap(d_act_idx, d_tmp_idx);
         n_active = static_cast<size_t>(new_active);
 
-        if (opt.enable_fallback && opt.fallback_tau_thin > 0 &&
-            static_cast<int>(removed) < opt.fallback_tau_thin) {
-            fallback = true;
-            break;
+        if (window_size > 0) {
+            if (window_filled < window_size) {
+                ++window_filled;
+            } else {
+                window_sum -= window[window_wi];
+            }
+            window[window_wi] = static_cast<int>(removed);
+            window_sum       += static_cast<long long>(removed);
+            window_wi         = (window_wi + 1) % window_size;
+
+            if (opt.enable_fallback && opt.fallback_tau_thin > 0 &&
+                window_filled == window_size) {
+                long long mean = window_sum / window_size;
+                if (mean < opt.fallback_tau_thin) {
+                    fallback = true;
+                    break;
+                }
+            }
         }
     }
 

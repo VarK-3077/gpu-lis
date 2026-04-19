@@ -10,14 +10,17 @@ using rank_t = int32_t;
 
 struct GpuOptions {
     // Absolute fallback: once the active array shrinks below this, move the
-    // remainder to CPU. Default picks a value where kernel-launch overhead
-    // dominates actual work.
+    // remainder to CPU.
     int   fallback_tau_abs = 4096;
 
-    // Thin-round fallback: if a round removed fewer than this many elements,
-    // bail out to CPU. Disabled at 0. Useful for random-perm at large n where
-    // n_active stays large but per-round throughput is tiny.
-    int   fallback_tau_thin = 0;
+    // Rolling-window thin fallback. After `fallback_window` rounds, compute
+    // the mean of the last W rounds' `m_r` (elements removed). If it falls
+    // below `fallback_tau_thin`, fall back to CPU. Single-round spikes like
+    // [1, big, 1, big, ...] don't trigger false positives; sorted / nearly
+    // sorted inputs where every round removes ~1 element trip it reliably.
+    // Set fallback_tau_thin = 0 to disable.
+    int   fallback_tau_thin = 256;
+    int   fallback_window   = 4;
 
     bool  enable_fallback = true;
     int   verbose         = 0;  // 0: quiet, 1: summary, 2: per-round

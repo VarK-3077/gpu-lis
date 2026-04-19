@@ -24,18 +24,26 @@ inline void par_do(Lf left, Rf right, bool) {
   if (!in_par_do) {
     in_par_do = true;  // at top level start up tasking
 #pragma omp parallel
+    {
 #pragma omp single
+      {
 #pragma omp task
-    left();
+        left();
 #pragma omp task
-    right();
+        right();
 #pragma omp taskwait
+      }
+    }
     in_par_do = false;
   } else {   // already started
 #pragma omp task
-    left();
+    {
+      left();
+    }
 #pragma omp task
-    right();
+    {
+      right();
+    }
 #pragma omp taskwait
   }
 }
