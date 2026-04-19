@@ -1,0 +1,104 @@
+#!/bin/bash
+#SBATCH --job-name=varshith_batch_sweep
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=36
+#SBATCH --gres=gpu:1
+#SBATCH --output=output_batch_sweep.log
+#SBATCH --error=error_batch_sweep.log
+#SBATCH --account=dlcv2025
+
+set -euo pipefail
+
+module load cuda 2>/dev/null || true
+export PATH=/usr/local/cuda/bin:${PATH:-}
+export LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}
+NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
+
+# Pin CPU threads for fair comparison.
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-36}
+export OMP_PROC_BIND=${OMP_PROC_BIND:-close}
+export OMP_PLACES=${OMP_PLACES:-cores}
+export OMP_NESTED=true
+export OMP_MAX_ACTIVE_LEVELS=4
+
+# --- Verify that 36 threads are actually spawned by an OpenMP binary ---
+cat > /tmp/_omp_check_$$.cpp <<'EOF'
+#include <omp.h>
+#include <cstdio>
+#include <cstdlib>
+int main() {
+    int spawned = 0;
+    #pragma omp parallel reduction(+:spawned)
+    { spawned += 1; }
+    std::printf("OMP_NUM_THREADS=%s  omp_get_max_threads=%d  spawned=%d\n",
+                getenv("OMP_NUM_THREADS") ? getenv("OMP_NUM_THREADS") : "(unset)",
+                omp_get_max_threads(), spawned);
+    return 0;
+}
+EOF
+g++ -O2 -fopenmp /tmp/_omp_check_$$.cpp -o /tmp/_omp_check_$$
+/tmp/_omp_check_$$
+rm -f /tmp/_omp_check_$$ /tmp/_omp_check_$$.cpp
+
+cd "$HOME/gpu-lis"
+
+nvidia-smi || true
+"$NVCC" --version | head -4
+
+# ---- Build ----
+make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" clean
+make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" -j
+
+# ---- Rebuild nLogn-LIS/weighted_lis too (for cpu_veb baseline) ----
+VEB_BIN="$HOME/gpu-lis/nLogn-LIS/weighted_lis"
+pushd "$HOME/gpu-lis/nLogn-LIS" >/dev/null
+make clean || true
+make || { echo "vEB build failed, continuing without it"; }
+popd >/dev/null
+
+BIN=./batch_bench
+CSV=${CSV:-results_batch.csv}
+
+# CSV header
+"$BIN" --csv-header > "$CSV"
+
+# ---- Correctness sanity first ----
+echo "=== sanity ===" >&2
+for p in random reverse sorted near; do
+    for n in 256 1024 2048; do
+        "$BIN" --num-queries 32 --n "$n" --pattern "$p" --config all --verify \
+            ${VEB_FLAGS:-${VEB_BIN:+--veb-bin $VEB_BIN}} 2>&1 | grep -E "pattern|verify" || true
+    done
+done
+
+# ---- Main sweep ----
+# Scaling Q with n fixed: shows GPU throughput wins as batch grows.
+# Scaling n with Q fixed: shows where the per-query-size crossover sits.
+echo "=== main sweep ===" >&2
+for Q in 1000 10000 100000 1000000; do
+    for n in 256 512 1024 2048; do
+        for p in random reverse sorted near; do
+            VEB_ARG=""
+            # vEB per-query shell-out: only include for small Q (process
+            # overhead makes larger Q prohibitively slow -- ~10 ms/query).
+            if [[ -x "$VEB_BIN" && "$Q" -le 1000 ]]; then
+                VEB_ARG="--veb-bin $VEB_BIN"
+            fi
+            "$BIN" --num-queries "$Q" --n "$n" --pattern "$p" \
+                --config all --csv $VEB_ARG >> "$CSV"
+        done
+    done
+done
+
+# ---- tau-sort sensitivity sweep on one cell ----
+echo "=== tau-sort sweep ===" >&2
+for tau in 0.70 0.80 0.85 0.90 0.95; do
+    for p in random near; do
+        "$BIN" --num-queries 100000 --n 1024 --pattern "$p" \
+            --config hybrid --csv --tau-sort "$tau" >> "$CSV"
+    done
+done
+
+echo "=== done ===" >&2
+wc -l "$CSV"

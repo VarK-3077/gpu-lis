@@ -2,13 +2,17 @@
 #SBATCH --job-name=varshith_gpulis_bench
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=32
+#SBATCH --cpus-per-task=36
 #SBATCH --gres=gpu:1
 #SBATCH --output=output_bench.log
 #SBATCH --error=error_bench.log
 #SBATCH --account=dlcv2025
+#SBATCH --time=06:00:00
 
-set -euo pipefail
+# NOTE: intentionally NOT using `set -e` around the sweep loop. The sweep
+# probes pathological inputs; if one cell fails (OOM, walltime-guard, etc.)
+# we want the rest of the cells to still run.
+set -uo pipefail
 
 module load cuda 2>/dev/null || true
 export PATH=/usr/local/cuda/bin:${PATH:-}
@@ -22,6 +26,7 @@ nvidia-smi || true
 g++ --version | head -1
 
 # --- Build our GPU bench ---
+set -e
 make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" clean
 make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" -j
 
@@ -33,41 +38,86 @@ make clean || true
 make
 popd >/dev/null
 test -x "$VEB_BIN" || { echo "vEB binary not found at $VEB_BIN" >&2; exit 1; }
+set +e
 
 BIN=./bench_lis
-REPS=${REPS:-5}
+REPS=${REPS:-3}
 TAU=${TAU:-4096}
 CSV=${CSV:-results.csv}
 TMPDIR=${TMPDIR:-/tmp}
 
-# Allow nested OpenMP: vEB code mixes parlay::par_do (top-level parallel region)
-# with inner par_for loops that want their own threads.
 export OMP_NESTED=true
 export OMP_MAX_ACTIVE_LEVELS=4
-export OMP_NUM_THREADS=${OMP_NUM_THREADS:-32}
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-36}
+export OMP_PROC_BIND=${OMP_PROC_BIND:-close}
+export OMP_PLACES=${OMP_PLACES:-cores}
 
-echo "n,pattern,k,ms_gpu,ms_gpu_nofb,ms_veb,sp_vs_veb,rounds_gpu,n_fb,ms_h2d,ms_fb,verify" > "$CSV"
+# --- Verify that 36 threads are actually spawned by an OpenMP binary ---
+cat > /tmp/_omp_check_$$.cpp <<'EOF'
+#include <omp.h>
+#include <cstdio>
+#include <cstdlib>
+int main() {
+    int spawned = 0;
+    #pragma omp parallel reduction(+:spawned)
+    { spawned += 1; }
+    const char* e = getenv("OMP_NUM_THREADS");
+    std::printf("OMP_NUM_THREADS=%s  omp_get_max_threads=%d  spawned=%d\n",
+                e ? e : "(unset)", omp_get_max_threads(), spawned);
+    return 0;
+}
+EOF
+g++ -O2 -fopenmp /tmp/_omp_check_$$.cpp -o /tmp/_omp_check_$$
+/tmp/_omp_check_$$
+rm -f /tmp/_omp_check_$$ /tmp/_omp_check_$$.cpp
 
-# Correctness sanity at small n.
-OMP_NUM_THREADS=32 "$BIN" -n 10000 -p random   -r 3 --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
-OMP_NUM_THREADS=32 "$BIN" -n 10000 -p reverse  -r 3 --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
-OMP_NUM_THREADS=32 "$BIN" -n 10000 -p near     -r 3 --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
-OMP_NUM_THREADS=32 "$BIN" -n 10000 -p range -k 100 -r 3 --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
+echo "n,pattern,k,ms_gpu,ms_gpu_nofb,ms_veb,ms_seq,sp_vs_veb,sp_vs_seq,rounds_gpu,n_fb,ms_h2d,ms_fb,verify" > "$CSV"
 
-# Main sweep. Skip n=1e8 for "sorted" / "near" (CPU baseline is too slow to be useful).
+run_cell() {
+    local label="$1"; shift
+    local t0 t1
+    t0=$(date +%s)
+    echo "[$(date +%H:%M:%S)] START $label" >&2
+    "$BIN" "$@" >> "$CSV"
+    local rc=$?
+    t1=$(date +%s)
+    echo "[$(date +%H:%M:%S)] END   $label  rc=$rc  elapsed=$((t1 - t0))s" >&2
+    return $rc
+}
+
+# Correctness sanity at small n (these go to stdout, not CSV).
+echo "=== sanity ===" >&2
+for p in random reverse near; do
+    "$BIN" -n 10000 -p "$p" -r 3 --seq --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
+done
+"$BIN" -n 10000 -p range -k 100 -r 3 --seq --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
+
+# Main sweep. We run each cell independently and never abort on failure.
+# n=1e8 is dropped for sorted/near (CPU fallback on 10^8 elements takes
+# tens of seconds per repeat -- interesting for the write-up but too slow
+# to finish in a reasonable walltime budget). Kept for random/reverse
+# where GPU handles it quickly.
+echo "=== main sweep ===" >&2
 for n in 10000 100000 1000000 10000000 100000000; do
     for p in random reverse sorted near; do
-        OMP_NUM_THREADS=32 "$BIN" -n "$n" -p "$p" -r "$REPS" \
-            --tau "$TAU" --csv \
-            --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR" >> "$CSV"
+        # Skip expensive cells at the biggest n.
+        if [[ "$n" == "100000000" && ( "$p" == "sorted" || "$p" == "near" ) ]]; then
+            echo "[$(date +%H:%M:%S)] SKIP  n=$n p=$p (fallback too slow at this scale)" >&2
+            continue
+        fi
+        run_cell "n=$n p=$p" \
+            -n "$n" -p "$p" -r "$REPS" --tau "$TAU" --csv --seq \
+            --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
     done
     for kfrac in 10 100 1000 10000; do
         k=$(( n < kfrac ? n : kfrac ))
-        OMP_NUM_THREADS=32 "$BIN" -n "$n" -p range -k "$k" -r "$REPS" \
-            --tau "$TAU" --csv \
-            --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR" >> "$CSV"
+        run_cell "n=$n p=range k=$k" \
+            -n "$n" -p range -k "$k" -r "$REPS" --tau "$TAU" --csv --seq \
+            --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
     done
 done
 
-echo "--- results.csv ---"
-cat "$CSV"
+echo "=== done at $(date +%H:%M:%S) ===" >&2
+wc -l "$CSV"
+echo "--- results.csv head ---"
+head -20 "$CSV"

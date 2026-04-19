@@ -254,7 +254,9 @@ rank_t compute_lis_gpu(const val_t* input, size_t n, rank_t* dp_out,
     st.ms_h2d       = ms_h2d;
     st.ms_gpu       = ms_gpu;
     st.ms_d2h       = ms_d2h;
-    st.ms_total     = ms_total + st.ms_fallback;
+    // ev_d2h_done is recorded AFTER the CPU fallback returns (see above), so
+    // the event elapsed already includes st.ms_fallback. Don't add it again.
+    st.ms_total     = ms_total;
     st.rounds_total = k_result;
 
     cudaEventDestroy(ev_start);

@@ -1,0 +1,50 @@
+#!/bin/bash
+#SBATCH --job-name=varshith_batch_step2
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=32
+#SBATCH --gres=gpu:1
+#SBATCH --output=output_batch_step2.log
+#SBATCH --error=error_batch_step2.log
+#SBATCH --account=dlcv2025
+
+set -euo pipefail
+
+module load cuda 2>/dev/null || true
+export PATH=/usr/local/cuda/bin:${PATH:-}
+export LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}
+NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
+
+cd "$HOME/gpu-lis"
+
+nvidia-smi || true
+"$NVCC" --version | head -4
+
+make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" clean
+make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" -j
+
+BIN=./batch_bench
+
+# Tier-1 verify across patterns. Q=16 is the Step 2 gate.
+echo "=== Step 2 gate: Q=16 verify ==="
+for p in random reverse sorted near; do
+    "$BIN" --num-queries 16 --n 256 --pattern "$p" --verify -v
+done
+"$BIN" --num-queries 16 --n 256 --pattern range --k 32 --verify -v
+
+# Wider correctness sanity: more queries, several sizes
+echo "=== Broader correctness ==="
+for n in 128 256 512 1024; do
+    for p in random reverse near; do
+        "$BIN" --num-queries 64 --n "$n" --pattern "$p" --verify
+    done
+done
+
+# Throughput taste (no verify)
+echo "=== Throughput taste ==="
+for n in 256 512 1024; do
+    "$BIN" --num-queries 10000  --n "$n" --pattern random
+    "$BIN" --num-queries 100000 --n "$n" --pattern random
+done
+
+echo "=== Step 2 done ==="

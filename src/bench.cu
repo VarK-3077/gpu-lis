@@ -153,6 +153,28 @@ struct RunResult {
     GpuStats st_best;
 };
 
+struct SeqResult {
+    bool   ok = false;
+    rank_t k  = 0;
+    double ms = 0;
+};
+
+// Sequential patience-sort baseline. Single-threaded, O(n log n). Same input
+// as the GPU and vEB runs. We time `repeats` iterations and report the best.
+static SeqResult time_seq(const std::vector<val_t>& input, int repeats) {
+    SeqResult r{};
+    r.ms = 1e300;
+    std::vector<rank_t> dp(input.size());
+    for (int i = 0; i < repeats; ++i) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        rank_t k = compute_lis_seq(input.data(), input.size(), dp.data());
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (ms < r.ms) { r.ms = ms; r.k = k; r.ok = true; }
+    }
+    return r;
+}
+
 static RunResult time_gpu(const std::vector<val_t>& input,
                           const GpuOptions& opt, int repeats,
                           std::vector<rank_t>& dp_out) {
@@ -190,6 +212,7 @@ static void usage(const char* prog) {
         "  --verify        verify against sequential\n"
         "  --veb-bin PATH  path to nLogn-LIS/weighted_lis binary for comparison\n"
         "  --tmpdir DIR    where to write temp input files (default /tmp)\n"
+        "  --seq           also time sequential patience-sort baseline\n"
         "  -v / -vv        verbose output\n"
         "  --csv           print single-line CSV\n",
         prog);
@@ -206,6 +229,7 @@ int main(int argc, char** argv) {
     bool        csv        = false;
     std::string veb_bin;
     std::string tmpdir     = "/tmp";
+    bool        do_seq     = false;
     GpuOptions  opt;
 
     for (int i = 1; i < argc; ++i) {
@@ -239,6 +263,7 @@ int main(int argc, char** argv) {
         else if (s == "--csv")         csv = true;
         else if (s == "--veb-bin" && i + 1 < argc) veb_bin = argv[++i];
         else if (s == "--tmpdir"  && i + 1 < argc) tmpdir  = argv[++i];
+        else if (s == "--seq")                     do_seq  = true;
         else if (s == "-h" || s == "--help") { usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown arg: %s\n", s.c_str()); return 1; }
     }
@@ -275,14 +300,30 @@ int main(int argc, char** argv) {
                      veb.k, rg.k, n, pname(p));
     }
 
+    // Sequential patience-sort baseline (same input as GPU and vEB).
+    // Isolates "GPU helps" from "sequential-patience-sort already beats vEB".
+    SeqResult seq{};
+    if (do_seq) {
+        seq = time_seq(input, repeats);
+        if (seq.ok && seq.k != rg.k) {
+            std::fprintf(stderr,
+                         "WARN: seq k=%d does not match GPU k=%d\n",
+                         seq.k, rg.k);
+        }
+    }
+
     if (csv) {
-        // n,pattern,k,ms_gpu,ms_gpu_nofb,ms_veb,sp_vs_veb,rounds_gpu,n_fb,ms_h2d,ms_fb,verify
+        // n,pattern,k,ms_gpu,ms_gpu_nofb,ms_veb,ms_seq,sp_vs_veb,sp_vs_seq,
+        //   rounds_gpu,n_fb,ms_h2d,ms_fb,verify
         double sp_veb = (veb.ok && rg.ms_best > 0) ? (veb.ms / rg.ms_best) : 0.0;
+        double sp_seq = (seq.ok && rg.ms_best > 0) ? (seq.ms / rg.ms_best) : 0.0;
         std::printf(
-            "%zu,%s,%d,%.4f,%.4f,%.4f,%.3f,%d,%zu,%.4f,%.4f,%s\n",
+            "%zu,%s,%d,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%d,%zu,%.4f,%.4f,%s\n",
             n, pname(p), rg.k, rg.ms_best,
             ran_nofb ? rg_nofb.ms_best : -1.0,
-            veb.ok ? veb.ms : -1.0, sp_veb,
+            veb.ok ? veb.ms : -1.0,
+            seq.ok ? seq.ms : -1.0,
+            sp_veb, sp_seq,
             rg.st_best.rounds_on_gpu, rg.st_best.n_fallback,
             rg.st_best.ms_h2d, rg.st_best.ms_fallback,
             do_verify ? (ok ? "ok" : "FAIL") : (k_match ? "-" : "k_mismatch"));
@@ -303,12 +344,16 @@ int main(int argc, char** argv) {
     } else {
         std::printf("  gpu no-fb   : skipped (fallback triggered — would be O(n^2))\n");
     }
-    if (veb.ok) {
+    if (veb.ok)
         std::printf("  veb (cpu)   : %8.3f ms  (k=%d)\n", veb.ms, veb.k);
-        std::printf("  speedup     : veb/gpu = %.2fx\n",
-                    veb.ms / rg.ms_best);
-    } else {
-        std::printf("  (no vEB baseline — pass --veb-bin to compare)\n");
+    if (seq.ok)
+        std::printf("  seq (cpu)   : %8.3f ms  (k=%d)\n", seq.ms, seq.k);
+    if (veb.ok || seq.ok) {
+        std::printf("  speedup     :");
+        if (veb.ok) std::printf("  veb/gpu=%.2fx", veb.ms / rg.ms_best);
+        if (seq.ok) std::printf("  seq/gpu=%.2fx", seq.ms / rg.ms_best);
+        if (veb.ok && seq.ok) std::printf("  seq/veb=%.2fx", seq.ms / veb.ms);
+        std::printf("\n");
     }
     if (do_verify)
         std::printf("  verify      : %s\n", ok ? "OK" : "FAIL");
