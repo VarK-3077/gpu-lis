@@ -231,8 +231,9 @@ void batch_lis_kernel_persistent(const val_t*  __restrict__ g_data,
     }
 }
 
-// Helper: launch the kernel for a specific (BLOCK, ITEMS, TILE) variant.
-// All callers pass the same device pointers; only the template params differ.
+// Helper: launch the kernel for a specific (BLOCK, ITEMS, TILE) variant on
+// a caller-supplied stream. Using the default stream would force all chunks
+// to serialize — pipelining needs per-chunk streams end-to-end.
 template <int BLOCK, int ITEMS, int TILE>
 static void launch_variant(const val_t* d_data,
                            const int*   d_q_offset,
@@ -244,6 +245,7 @@ static void launch_variant(const val_t* d_data,
                            int*         d_counter,
                            int          numSMs,
                            const BatchGpuOptions& opt,
+                           cudaStream_t stream,
                            int*         grid_out)
 {
     int persistent_grid = std::max(1, opt.grid_multiplier * numSMs);
@@ -254,17 +256,44 @@ static void launch_variant(const val_t* d_data,
 
     if (opt.use_grid_strided) {
         batch_lis_kernel_grid<BLOCK, ITEMS, TILE>
-            <<<grid, BLOCK>>>(d_data, d_q_offset, d_q_n, d_q_dp_off,
-                              num_queries, d_dp, d_k);
+            <<<grid, BLOCK, 0, stream>>>(d_data, d_q_offset, d_q_n, d_q_dp_off,
+                                         num_queries, d_dp, d_k);
     } else {
         const int chunk = opt.steal_chunk > 0 ? opt.steal_chunk : 1;
         batch_lis_kernel_persistent<BLOCK, ITEMS, TILE>
-            <<<grid, BLOCK>>>(d_data, d_q_offset, d_q_n, d_q_dp_off,
-                              num_queries, d_dp, d_k, d_counter, chunk);
+            <<<grid, BLOCK, 0, stream>>>(d_data, d_q_offset, d_q_n, d_q_dp_off,
+                                         num_queries, d_dp, d_k,
+                                         d_counter, chunk);
     }
 }
 
 } // anonymous namespace
+
+// Per-stream ping-pong buffer. One of these is allocated per CUDA stream;
+// chunks cycle through them. While one buffer's kernel+D2H is on the GPU,
+// the other buffer's H2D for the next chunk can run in parallel.
+struct ChunkBuf {
+    val_t*       d_data      = nullptr;
+    int*         d_q_offset  = nullptr;
+    int*         d_q_n       = nullptr;
+    int*         d_q_dp_off  = nullptr;
+    rank_t*      d_dp        = nullptr;
+    rank_t*      d_k         = nullptr;
+    int*         d_counter   = nullptr;
+    cudaStream_t stream      = nullptr;
+    int*         h_off_pin   = nullptr;   // pinned host staging for SoA descriptors
+    int*         h_n_pin     = nullptr;
+    int*         h_dp_off_pin = nullptr;
+    bool         in_flight   = false;
+};
+
+// Estimate per-query device memory footprint. Used to derive chunk size.
+static inline std::size_t per_query_bytes(int tile) {
+    // data + dp (two TILE-sized arrays per query) + descriptor SoA (3 ints)
+    return static_cast<std::size_t>(tile) * 2 * sizeof(val_t)
+         + 3 * sizeof(int)
+         + sizeof(rank_t);  // k
+}
 
 void compute_lis_batch_gpu(const val_t*      h_data,
                            const BatchQuery* h_queries,
@@ -282,24 +311,14 @@ void compute_lis_batch_gpu(const val_t*      h_data,
         return;
     }
 
-    // Phase 1 supports two kernel variants:
-    //   SMALL:  BLOCK=256, ITEMS=4, TILE=1024  (~16 KB shmem, ~2-3 CTAs/SM)
-    //   MEDIUM: BLOCK=256, ITEMS=8, TILE=2048  (~32 KB shmem, 1 CTA/SM)
-    // Chosen per-batch by max query size. Step 5's hybrid dispatcher can do
-    // proper bucketed 2-launch splits; this launcher picks one bucket.
+    // Two kernel variants (SMALL / MEDIUM) picked per-batch by max n.
     constexpr int SMALL_TILE  = 1024;
     constexpr int MEDIUM_TILE = 2048;
 
-    int max_n       = 0;
-    int data_extent = 0;
-    int dp_extent   = 0;
+    int max_n = 0;
     for (size_t q = 0; q < num_queries; ++q) {
         const BatchQuery& qd = h_queries[q];
         if (qd.n > max_n) max_n = qd.n;
-        int end_d  = qd.offset    + qd.n;
-        int end_dp = qd.dp_offset + qd.n;
-        if (end_d  > data_extent) data_extent = end_d;
-        if (end_dp > dp_extent)   dp_extent   = end_dp;
         st.total_elements += qd.n;
     }
     st.max_n = max_n;
@@ -313,105 +332,245 @@ void compute_lis_batch_gpu(const val_t*      h_data,
         std::exit(1);
     }
 
-    val_t*  d_data      = nullptr;
-    int*    d_q_offset  = nullptr;
-    int*    d_q_n       = nullptr;
-    int*    d_q_dp_off  = nullptr;
-    rank_t* d_dp        = nullptr;
-    rank_t* d_k         = nullptr;
-    int*    d_counter   = nullptr;
-
-    CUDA_OK(cudaMalloc(&d_data,     sizeof(val_t)  * data_extent));
-    CUDA_OK(cudaMalloc(&d_q_offset, sizeof(int)    * num_queries));
-    CUDA_OK(cudaMalloc(&d_q_n,      sizeof(int)    * num_queries));
-    CUDA_OK(cudaMalloc(&d_q_dp_off, sizeof(int)    * num_queries));
-    CUDA_OK(cudaMalloc(&d_dp,       sizeof(rank_t) * dp_extent));
-    if (h_k_per_query)
-        CUDA_OK(cudaMalloc(&d_k, sizeof(rank_t) * num_queries));
-    CUDA_OK(cudaMalloc(&d_counter, sizeof(int)));
-
-    CUDA_OK(cudaMemsetAsync(d_dp, 0, sizeof(rank_t) * dp_extent));
-    CUDA_OK(cudaMemsetAsync(d_counter, 0, sizeof(int)));
-
-    std::vector<int> h_off(num_queries);
-    std::vector<int> h_n(num_queries);
-    std::vector<int> h_dpoff(num_queries);
-    for (size_t q = 0; q < num_queries; ++q) {
-        h_off  [q] = h_queries[q].offset;
-        h_n    [q] = h_queries[q].n;
-        h_dpoff[q] = h_queries[q].dp_offset;
-    }
-
-    cudaEvent_t ev0, ev1, ev2, ev3;
-    CUDA_OK(cudaEventCreate(&ev0));
-    CUDA_OK(cudaEventCreate(&ev1));
-    CUDA_OK(cudaEventCreate(&ev2));
-    CUDA_OK(cudaEventCreate(&ev3));
-    CUDA_OK(cudaEventRecord(ev0));
-
-    CUDA_OK(cudaMemcpyAsync(d_data,     h_data,         sizeof(val_t) * data_extent, cudaMemcpyHostToDevice));
-    CUDA_OK(cudaMemcpyAsync(d_q_offset, h_off.data(),   sizeof(int)   * num_queries, cudaMemcpyHostToDevice));
-    CUDA_OK(cudaMemcpyAsync(d_q_n,      h_n.data(),     sizeof(int)   * num_queries, cudaMemcpyHostToDevice));
-    CUDA_OK(cudaMemcpyAsync(d_q_dp_off, h_dpoff.data(), sizeof(int)   * num_queries, cudaMemcpyHostToDevice));
-    CUDA_OK(cudaEventRecord(ev1));
-
     int numSMs = 0, dev = 0;
     CUDA_OK(cudaGetDevice(&dev));
     CUDA_OK(cudaDeviceGetAttribute(&numSMs, cudaDevAttrMultiProcessorCount, dev));
 
-    int grid = 0;
-    if (chosen_tile == SMALL_TILE) {
-        launch_variant<256, 4, 1024>(d_data, d_q_offset, d_q_n, d_q_dp_off,
-                                     static_cast<int>(num_queries),
-                                     d_dp, d_k, d_counter, numSMs, opt, &grid);
+    // ---- Derive chunk size ----
+    // Target: each chunk ≤ opt.chunk_bytes of device memory (after accounting
+    // for both ping-pong buffers). Simpler: cap one buffer to chunk_bytes.
+    const int           num_streams = std::max(1, opt.num_streams);
+    const std::size_t   pq_bytes    = per_query_bytes(chosen_tile);
+    size_t              max_chunk_Q;
+    if (opt.chunk_bytes == 0) {
+        max_chunk_Q = num_queries;
     } else {
-        launch_variant<256, 8, 2048>(d_data, d_q_offset, d_q_n, d_q_dp_off,
-                                     static_cast<int>(num_queries),
-                                     d_dp, d_k, d_counter, numSMs, opt, &grid);
+        max_chunk_Q = opt.chunk_bytes / pq_bytes;
+        if (max_chunk_Q < 1) max_chunk_Q = 1;
+        if (max_chunk_Q > num_queries) max_chunk_Q = num_queries;
     }
-    st.num_ctas = grid;
+
+    const size_t num_chunks =
+        (num_queries + max_chunk_Q - 1) / max_chunk_Q;
 
     if (opt.verbose >= 1) {
         std::fprintf(stderr,
-                     "batch_lis: num_q=%zu max_n=%d tile=%d grid=%d (%d SMs) "
-                     "mode=%s chunk=%d\n",
-                     num_queries, max_n, chosen_tile, grid, numSMs,
-                     opt.use_grid_strided ? "grid-strided" : "persistent",
-                     opt.steal_chunk);
+                     "batch_lis: num_q=%zu max_n=%d tile=%d chunks=%zu "
+                     "(chunk_Q=%zu) streams=%d grid_mul=%d mode=%s\n",
+                     num_queries, max_n, chosen_tile,
+                     num_chunks, max_chunk_Q, num_streams,
+                     opt.grid_multiplier,
+                     opt.use_grid_strided ? "grid-strided" : "persistent");
     }
-    CUDA_OK(cudaEventRecord(ev2));
 
-    CUDA_OK(cudaMemcpyAsync(h_dp_out, d_dp, sizeof(rank_t) * dp_extent,
-                            cudaMemcpyDeviceToHost));
-    if (h_k_per_query) {
-        CUDA_OK(cudaMemcpyAsync(h_k_per_query, d_k,
-                                sizeof(rank_t) * num_queries,
-                                cudaMemcpyDeviceToHost));
+    // ---- Allocate ping-pong buffers (one per stream), sized for max chunk ----
+    std::vector<ChunkBuf> bufs(num_streams);
+    for (auto& b : bufs) {
+        // Non-blocking stream: doesn't implicitly synchronize with the NULL
+        // default stream. Required for real pipelining — cudaStreamCreate()
+        // alone creates a blocking stream.
+        CUDA_OK(cudaStreamCreateWithFlags(&b.stream, cudaStreamNonBlocking));
+        CUDA_OK(cudaMalloc(&b.d_data,     sizeof(val_t)  * max_chunk_Q * chosen_tile));
+        CUDA_OK(cudaMalloc(&b.d_q_offset, sizeof(int)    * max_chunk_Q));
+        CUDA_OK(cudaMalloc(&b.d_q_n,      sizeof(int)    * max_chunk_Q));
+        CUDA_OK(cudaMalloc(&b.d_q_dp_off, sizeof(int)    * max_chunk_Q));
+        CUDA_OK(cudaMalloc(&b.d_dp,       sizeof(rank_t) * max_chunk_Q * chosen_tile));
+        if (h_k_per_query)
+            CUDA_OK(cudaMalloc(&b.d_k,    sizeof(rank_t) * max_chunk_Q));
+        CUDA_OK(cudaMalloc(&b.d_counter,  sizeof(int)));
+
+        // Pinned host SoA staging — required for truly async H2D.
+        CUDA_OK(cudaMallocHost(&b.h_off_pin,    sizeof(int) * max_chunk_Q));
+        CUDA_OK(cudaMallocHost(&b.h_n_pin,      sizeof(int) * max_chunk_Q));
+        CUDA_OK(cudaMallocHost(&b.h_dp_off_pin, sizeof(int) * max_chunk_Q));
     }
-    CUDA_OK(cudaEventRecord(ev3));
-    CUDA_OK(cudaEventSynchronize(ev3));
 
-    float ms_h2d = 0, ms_k = 0, ms_d2h = 0, ms_total = 0;
-    CUDA_OK(cudaEventElapsedTime(&ms_h2d,   ev0, ev1));
-    CUDA_OK(cudaEventElapsedTime(&ms_k,     ev1, ev2));
-    CUDA_OK(cudaEventElapsedTime(&ms_d2h,   ev2, ev3));
-    CUDA_OK(cudaEventElapsedTime(&ms_total, ev0, ev3));
-    st.ms_h2d    = ms_h2d;
-    st.ms_kernel = ms_k;
-    st.ms_d2h    = ms_d2h;
+    // ---- Page-lock caller's host buffers so cudaMemcpyAsync is truly async.
+    // Without pinning, H2D from unpinned host memory falls back to
+    // synchronous behavior inside CUDA, which kills pipelining. We register
+    // once for the whole batch and unregister at the end — cheaper than
+    // per-chunk register calls.
+    std::size_t h_data_bytes = 0;
+    std::size_t h_dp_bytes   = 0;
+    for (size_t q = 0; q < num_queries; ++q) {
+        const BatchQuery& qd = h_queries[q];
+        std::size_t end_d  = static_cast<std::size_t>(qd.offset)    + qd.n;
+        std::size_t end_dp = static_cast<std::size_t>(qd.dp_offset) + qd.n;
+        if (end_d  > h_data_bytes) h_data_bytes = end_d;
+        if (end_dp > h_dp_bytes)   h_dp_bytes   = end_dp;
+    }
+    h_data_bytes *= sizeof(val_t);
+    h_dp_bytes   *= sizeof(rank_t);
+    std::size_t h_k_bytes = h_k_per_query ? sizeof(rank_t) * num_queries : 0;
+
+    bool data_registered = false, dp_registered = false, k_registered = false;
+    if (h_data_bytes > 0 &&
+        cudaHostRegister(const_cast<val_t*>(h_data), h_data_bytes,
+                         cudaHostRegisterDefault) == cudaSuccess)
+        data_registered = true;
+    if (h_dp_bytes > 0 &&
+        cudaHostRegister(h_dp_out, h_dp_bytes, cudaHostRegisterDefault)
+            == cudaSuccess)
+        dp_registered = true;
+    if (h_k_bytes > 0 &&
+        cudaHostRegister(h_k_per_query, h_k_bytes, cudaHostRegisterDefault)
+            == cudaSuccess)
+        k_registered = true;
+    // clear any error from a failed register — we silently fall back to
+    // unpinned (slower but correct).
+    cudaGetLastError();
+
+    cudaEvent_t ev_start, ev_end;
+    CUDA_OK(cudaEventCreate(&ev_start));
+    CUDA_OK(cudaEventCreate(&ev_end));
+    CUDA_OK(cudaEventRecord(ev_start, bufs[0].stream));
+
+    // Accumulated CUDA event times across chunks (for reporting).
+    float ms_h2d_sum = 0, ms_kernel_sum = 0, ms_d2h_sum = 0;
+    std::vector<cudaEvent_t> chunk_events;
+    chunk_events.reserve(num_chunks * 3);
+
+    int grid_reported = 0;
+
+    // ---- Chunk loop ----
+    for (size_t ci = 0; ci < num_chunks; ++ci) {
+        size_t q_start = ci * max_chunk_Q;
+        size_t q_end   = std::min(q_start + max_chunk_Q, num_queries);
+        size_t chunk_Q = q_end - q_start;
+        int    slot    = static_cast<int>(ci % num_streams);
+        ChunkBuf& buf  = bufs[slot];
+
+        // Wait for the previous use of this buffer (if any). This is the
+        // point where the pipeline stalls if the kernel is slower than
+        // the next H2D — which is what we want (kernel is the work).
+        if (buf.in_flight) {
+            CUDA_OK(cudaStreamSynchronize(buf.stream));
+            buf.in_flight = false;
+        }
+
+        // Build per-chunk SoA descriptors in pinned memory. Input data in
+        // the caller's h_data is assumed contiguous for this chunk (true for
+        // the bench harness and for any naturally-packed query stream).
+        int chunk_base_offset    = h_queries[q_start].offset;
+        int chunk_base_dp_offset = h_queries[q_start].dp_offset;
+        int chunk_data_bytes     = 0;
+        int chunk_dp_bytes       = 0;
+        for (size_t i = 0; i < chunk_Q; ++i) {
+            const BatchQuery& qd = h_queries[q_start + i];
+            buf.h_off_pin[i]    = qd.offset    - chunk_base_offset;
+            buf.h_n_pin[i]      = qd.n;
+            buf.h_dp_off_pin[i] = qd.dp_offset - chunk_base_dp_offset;
+            int end_d  = buf.h_off_pin[i]    + qd.n;
+            int end_dp = buf.h_dp_off_pin[i] + qd.n;
+            if (end_d  > chunk_data_bytes) chunk_data_bytes = end_d;
+            if (end_dp > chunk_dp_bytes)   chunk_dp_bytes   = end_dp;
+        }
+
+        cudaEvent_t e_h2d0, e_h2d1, e_kern, e_d2h;
+        CUDA_OK(cudaEventCreate(&e_h2d0));
+        CUDA_OK(cudaEventCreate(&e_h2d1));
+        CUDA_OK(cudaEventCreate(&e_kern));
+        CUDA_OK(cudaEventCreate(&e_d2h));
+        chunk_events.push_back(e_h2d0);
+        chunk_events.push_back(e_h2d1);
+        chunk_events.push_back(e_kern);
+        chunk_events.push_back(e_d2h);
+
+        // H2D
+        CUDA_OK(cudaEventRecord(e_h2d0, buf.stream));
+        CUDA_OK(cudaMemcpyAsync(buf.d_data,
+                                h_data + chunk_base_offset,
+                                sizeof(val_t) * chunk_data_bytes,
+                                cudaMemcpyHostToDevice, buf.stream));
+        CUDA_OK(cudaMemcpyAsync(buf.d_q_offset, buf.h_off_pin,
+                                sizeof(int) * chunk_Q,
+                                cudaMemcpyHostToDevice, buf.stream));
+        CUDA_OK(cudaMemcpyAsync(buf.d_q_n, buf.h_n_pin,
+                                sizeof(int) * chunk_Q,
+                                cudaMemcpyHostToDevice, buf.stream));
+        CUDA_OK(cudaMemcpyAsync(buf.d_q_dp_off, buf.h_dp_off_pin,
+                                sizeof(int) * chunk_Q,
+                                cudaMemcpyHostToDevice, buf.stream));
+        CUDA_OK(cudaMemsetAsync(buf.d_counter, 0, sizeof(int), buf.stream));
+        CUDA_OK(cudaEventRecord(e_h2d1, buf.stream));
+
+        // Kernel (selects variant by chosen_tile at compile time via template)
+        int grid_local = 0;
+        if (chosen_tile == SMALL_TILE) {
+            launch_variant<256, 4, 1024>(
+                buf.d_data, buf.d_q_offset, buf.d_q_n, buf.d_q_dp_off,
+                static_cast<int>(chunk_Q),
+                buf.d_dp, buf.d_k, buf.d_counter, numSMs, opt,
+                buf.stream, &grid_local);
+        } else {
+            launch_variant<256, 8, 2048>(
+                buf.d_data, buf.d_q_offset, buf.d_q_n, buf.d_q_dp_off,
+                static_cast<int>(chunk_Q),
+                buf.d_dp, buf.d_k, buf.d_counter, numSMs, opt,
+                buf.stream, &grid_local);
+        }
+        grid_reported = grid_local;
+        CUDA_OK(cudaEventRecord(e_kern, buf.stream));
+
+        // D2H: contiguous region of dp for this chunk.
+        CUDA_OK(cudaMemcpyAsync(h_dp_out + chunk_base_dp_offset,
+                                buf.d_dp,
+                                sizeof(rank_t) * chunk_dp_bytes,
+                                cudaMemcpyDeviceToHost, buf.stream));
+        if (h_k_per_query) {
+            CUDA_OK(cudaMemcpyAsync(h_k_per_query + q_start, buf.d_k,
+                                    sizeof(rank_t) * chunk_Q,
+                                    cudaMemcpyDeviceToHost, buf.stream));
+        }
+        CUDA_OK(cudaEventRecord(e_d2h, buf.stream));
+
+        buf.in_flight = true;
+    }
+
+    // ---- Wait for all chunks to finish, then accumulate event times ----
+    for (auto& b : bufs) {
+        if (b.in_flight) {
+            CUDA_OK(cudaStreamSynchronize(b.stream));
+            b.in_flight = false;
+        }
+    }
+    CUDA_OK(cudaEventRecord(ev_end, bufs[0].stream));
+    CUDA_OK(cudaEventSynchronize(ev_end));
+
+    for (size_t i = 0; i + 3 < chunk_events.size(); i += 4) {
+        float ms;
+        CUDA_OK(cudaEventElapsedTime(&ms, chunk_events[i],   chunk_events[i+1])); ms_h2d_sum    += ms;
+        CUDA_OK(cudaEventElapsedTime(&ms, chunk_events[i+1], chunk_events[i+2])); ms_kernel_sum += ms;
+        CUDA_OK(cudaEventElapsedTime(&ms, chunk_events[i+2], chunk_events[i+3])); ms_d2h_sum    += ms;
+    }
+    float ms_total = 0;
+    CUDA_OK(cudaEventElapsedTime(&ms_total, ev_start, ev_end));
+    st.ms_h2d    = ms_h2d_sum;
+    st.ms_kernel = ms_kernel_sum;
+    st.ms_d2h    = ms_d2h_sum;
     st.ms_total  = ms_total;
+    st.num_ctas  = grid_reported;
 
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
-    cudaEventDestroy(ev2);
-    cudaEventDestroy(ev3);
-    cudaFree(d_data);
-    cudaFree(d_q_offset);
-    cudaFree(d_q_n);
-    cudaFree(d_q_dp_off);
-    cudaFree(d_dp);
-    if (d_k) cudaFree(d_k);
-    cudaFree(d_counter);
+    // ---- Cleanup ----
+    if (data_registered) cudaHostUnregister(const_cast<val_t*>(h_data));
+    if (dp_registered)   cudaHostUnregister(h_dp_out);
+    if (k_registered)    cudaHostUnregister(h_k_per_query);
+    for (auto e : chunk_events) cudaEventDestroy(e);
+    cudaEventDestroy(ev_start);
+    cudaEventDestroy(ev_end);
+    for (auto& b : bufs) {
+        cudaFree(b.d_data);
+        cudaFree(b.d_q_offset);
+        cudaFree(b.d_q_n);
+        cudaFree(b.d_q_dp_off);
+        cudaFree(b.d_dp);
+        if (b.d_k) cudaFree(b.d_k);
+        cudaFree(b.d_counter);
+        cudaFreeHost(b.h_off_pin);
+        cudaFreeHost(b.h_n_pin);
+        cudaFreeHost(b.h_dp_off_pin);
+        cudaStreamDestroy(b.stream);
+    }
 
     if (stats) *stats = st;
 }

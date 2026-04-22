@@ -31,6 +31,16 @@ struct BatchGpuOptions {
     // workloads; equivalent output to work-stealing.
     bool use_grid_strided = false;
 
+    // Chunked-streaming controls. We split the batch into chunks that each
+    // fit in `chunk_bytes` of device memory, then pipeline
+    // H2D / kernel / D2H across `num_streams` CUDA streams with ping-pong
+    // buffers. The pipeline overlaps PCIe with compute — at large Q the
+    // H2D+D2H of 2× batch-sized buffers dominates, so hiding them behind
+    // kernel launches is the main throughput lever.
+    // chunk_bytes = 0 disables splitting (one chunk = whole batch).
+    std::size_t chunk_bytes = std::size_t{1} << 30;   // 1 GB default
+    int         num_streams = 2;                      // 1 disables pipelining
+
     int  verbose          = 0;
 };
 

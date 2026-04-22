@@ -157,6 +157,8 @@ static void usage(const char* prog) {
         "  --grid-strided       use grid-strided dispatch (default: persistent)\n"
         "  --steal-chunk N      persistent mode steal-batch size (default 8)\n"
         "  --grid-mul N         CTA-per-SM multiplier (default 2)\n"
+        "  --chunk-bytes N      device memory budget per chunk (default 1GB, 0=no chunking)\n"
+        "  --streams N          number of CUDA streams for pipelining (default 2)\n"
         "  --csv                CSV output (one row per config, no prose)\n"
         "  --csv-header         print header row and exit\n"
         "  --verify             tier-1 full-dp compare against CPU reference\n"
@@ -339,6 +341,8 @@ int main(int argc, char** argv) {
         else if (s == "--grid-strided")                 gpu_opt.use_grid_strided = true;
         else if (s == "--steal-chunk"  && i + 1 < argc) gpu_opt.steal_chunk     = std::atoi(argv[++i]);
         else if (s == "--grid-mul"     && i + 1 < argc) gpu_opt.grid_multiplier = std::atoi(argv[++i]);
+        else if (s == "--chunk-bytes"  && i + 1 < argc) gpu_opt.chunk_bytes = std::strtoull(argv[++i], nullptr, 10);
+        else if (s == "--streams"      && i + 1 < argc) gpu_opt.num_streams = std::atoi(argv[++i]);
         else if (s == "--verify")                       do_verify = true;
         else if (s == "--csv")                          csv = true;
         else if (s == "--csv-header") { std::printf("%s\n", CSV_HEADER); return 0; }

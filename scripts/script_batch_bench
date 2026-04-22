@@ -7,22 +7,24 @@
 #SBATCH --output=output_batch_sweep.log
 #SBATCH --error=error_batch_sweep.log
 #SBATCH --account=dlcv2025
+#SBATCH --time=06:00:00
 
-set -euo pipefail
+# Don't abort the whole sweep on one failing cell (OOM, timeout, etc.).
+set -uo pipefail
 
 module load cuda 2>/dev/null || true
 export PATH=/usr/local/cuda/bin:${PATH:-}
 export LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}
 NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
 
-# Pin CPU threads for fair comparison.
+# Pin CPU threads for fair comparison across cpu-pool / hybrid.
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-36}
 export OMP_PROC_BIND=${OMP_PROC_BIND:-close}
 export OMP_PLACES=${OMP_PLACES:-cores}
 export OMP_NESTED=true
 export OMP_MAX_ACTIVE_LEVELS=4
 
-# --- Verify that 36 threads are actually spawned by an OpenMP binary ---
+# --- Verify that OMP_NUM_THREADS threads actually spawn ---
 cat > /tmp/_omp_check_$$.cpp <<'EOF'
 #include <omp.h>
 #include <cstdio>
@@ -46,59 +48,96 @@ cd "$HOME/gpu-lis"
 nvidia-smi || true
 "$NVCC" --version | head -4
 
-# ---- Build ----
+# ---- Build (strict) ----
+set -e
 make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" clean
 make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" -j
 
-# ---- Rebuild nLogn-LIS/weighted_lis too (for cpu_veb baseline) ----
+# ---- Rebuild nLogn-LIS/weighted_lis for cpu_veb baseline ----
 VEB_BIN="$HOME/gpu-lis/nLogn-LIS/weighted_lis"
 pushd "$HOME/gpu-lis/nLogn-LIS" >/dev/null
 make clean || true
 make || { echo "vEB build failed, continuing without it"; }
 popd >/dev/null
+set +e
 
 BIN=./batch_bench
 CSV=${CSV:-results_batch.csv}
 
+# Streaming knobs. On A5000 (24 GB), 2 GB chunks with 2 streams leave
+# plenty of headroom for simultaneous buffers + CUDA context.
+CHUNK_BYTES=${CHUNK_BYTES:-$((2*1024*1024*1024))}
+STREAMS=${STREAMS:-2}
+
 # CSV header
 "$BIN" --csv-header > "$CSV"
 
-# ---- Correctness sanity first ----
+run_cell() {
+    local label="$1"; shift
+    local t0 t1
+    t0=$(date +%s)
+    echo "[$(date +%H:%M:%S)] START $label" >&2
+    "$BIN" "$@" >> "$CSV"
+    local rc=$?
+    t1=$(date +%s)
+    echo "[$(date +%H:%M:%S)] END   $label  rc=$rc  elapsed=$((t1 - t0))s" >&2
+    return $rc
+}
+
+# ---- Correctness sanity (stdout, not CSV) ----
 echo "=== sanity ===" >&2
 for p in random reverse sorted near; do
     for n in 256 1024 2048; do
+        VEB_ARG=""
+        [[ -x "$VEB_BIN" ]] && VEB_ARG="--veb-bin $VEB_BIN"
         "$BIN" --num-queries 32 --n "$n" --pattern "$p" --config all --verify \
-            ${VEB_FLAGS:-${VEB_BIN:+--veb-bin $VEB_BIN}} 2>&1 | grep -E "pattern|verify" || true
+            --streams "$STREAMS" --chunk-bytes "$CHUNK_BYTES" \
+            $VEB_ARG 2>&1 | grep -E "pattern|verify" || true
     done
 done
 
 # ---- Main sweep ----
-# Scaling Q with n fixed: shows GPU throughput wins as batch grows.
-# Scaling n with Q fixed: shows where the per-query-size crossover sits.
+# - Scaling Q with n fixed shows where GPU throughput dominates.
+# - Scaling n shows the per-query-size crossover.
+# - cpu_veb only at Q<=1000 (process-spawn overhead ~10 ms/query).
 echo "=== main sweep ===" >&2
 for Q in 1000 10000 100000 1000000; do
     for n in 256 512 1024 2048; do
         for p in random reverse sorted near; do
             VEB_ARG=""
-            # vEB per-query shell-out: only include for small Q (process
-            # overhead makes larger Q prohibitively slow -- ~10 ms/query).
             if [[ -x "$VEB_BIN" && "$Q" -le 1000 ]]; then
                 VEB_ARG="--veb-bin $VEB_BIN"
             fi
-            "$BIN" --num-queries "$Q" --n "$n" --pattern "$p" \
-                --config all --csv $VEB_ARG >> "$CSV"
+            run_cell "Q=$Q n=$n p=$p" \
+                --num-queries "$Q" --n "$n" --pattern "$p" \
+                --config all --csv \
+                --streams "$STREAMS" --chunk-bytes "$CHUNK_BYTES" \
+                $VEB_ARG
         done
     done
 done
 
-# ---- tau-sort sensitivity sweep on one cell ----
+# ---- tau-sort sensitivity on one representative cell ----
 echo "=== tau-sort sweep ===" >&2
 for tau in 0.70 0.80 0.85 0.90 0.95; do
     for p in random near; do
-        "$BIN" --num-queries 100000 --n 1024 --pattern "$p" \
-            --config hybrid --csv --tau-sort "$tau" >> "$CSV"
+        run_cell "tau=$tau p=$p" \
+            --num-queries 100000 --n 1024 --pattern "$p" \
+            --config hybrid --csv --tau-sort "$tau" \
+            --streams "$STREAMS" --chunk-bytes "$CHUNK_BYTES"
     done
 done
 
-echo "=== done ===" >&2
+# ---- streams sweep on one cell (measure pipelining gain) ----
+echo "=== streams sweep ===" >&2
+for s in 1 2 4; do
+    run_cell "streams=$s Q=500k random" \
+        --num-queries 500000 --n 1024 --pattern random \
+        --config gpu --csv \
+        --streams "$s" --chunk-bytes "$CHUNK_BYTES"
+done
+
+echo "=== done at $(date +%H:%M:%S) ===" >&2
 wc -l "$CSV"
+echo "--- results_batch.csv head ---"
+head -5 "$CSV"

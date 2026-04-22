@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <thread>
@@ -44,8 +45,9 @@ float sortedness_sample(const val_t* a, int n, int sample_pairs,
 struct HybridScratch {
     std::vector<std::uint8_t>   to_cpu;
     std::vector<std::size_t>    cpu_ids;
-    std::vector<BatchQuery>     gpu_queries;
+    std::vector<BatchQuery>     gpu_queries;       // remapped (contiguous offsets)
     std::vector<std::size_t>    gpu_orig_q;
+    std::vector<val_t>          gpu_data_packed;   // contiguous per-query data
     std::vector<rank_t>         gpu_dp_staging;
     std::vector<rank_t>         gpu_k_staging;
 
@@ -115,6 +117,35 @@ void run_batch_hybrid(const val_t*              h_data,
             sc.gpu_orig_q.push_back(q);
         }
     }
+
+    // When the classifier sends any queries to CPU, the GPU subset will
+    // have scattered offsets in h_data and h_dp_out. compute_lis_batch_gpu's
+    // chunker assumes contiguous per-chunk regions, so we pack both the
+    // input data and (via remapped dp_offsets) the output into dense
+    // staging buffers. When cpu_frac == 0, the GPU subset IS the full batch
+    // in its original order — we can skip packing and pass the caller's
+    // buffers straight through.
+    const bool need_packing = !sc.cpu_ids.empty();
+    int gpu_data_cursor = 0;
+    int gpu_dp_cursor   = 0;
+    if (need_packing && !sc.gpu_queries.empty()) {
+        for (auto& qd : sc.gpu_queries) {
+            qd.offset    = gpu_data_cursor;
+            qd.dp_offset = gpu_dp_cursor;
+            int padded_n = (qd.n + 3) & ~3;        // 16-byte alignment
+            gpu_data_cursor += padded_n;
+            gpu_dp_cursor   += qd.n;
+        }
+        if (sc.gpu_data_packed.size() < static_cast<std::size_t>(gpu_data_cursor))
+            sc.gpu_data_packed.resize(gpu_data_cursor);
+        pool->parallel_for(sc.gpu_queries.size(), [&](std::size_t i) {
+            const BatchQuery& qd_src = h_queries[sc.gpu_orig_q[i]];
+            const BatchQuery& qd_dst = sc.gpu_queries[i];
+            std::memcpy(sc.gpu_data_packed.data() + qd_dst.offset,
+                        h_data + qd_src.offset,
+                        qd_src.n * sizeof(val_t));
+        });
+    }
     auto part1 = std::chrono::steady_clock::now();
     double ms_partition =
         std::chrono::duration<double, std::milli>(part1 - part0).count();
@@ -153,25 +184,22 @@ void run_batch_hybrid(const val_t*              h_data,
     }
 
     // ---- Phase 3b: GPU batch (blocking) ----
-    // If no query went to CPU we can write GPU results directly to the
-    // caller's h_dp_out / h_k_per_query — no staging + scatter needed. This
-    // is the common fast path on random/reverse batches where the
-    // classifier routes nothing to CPU.
+    // need_packing decides the fast path:
+    //   false: gpu subset == full batch, original layout. Pass caller's
+    //          h_data / h_dp_out through without copies.
+    //   true:  gpu subset scattered — use packed data input and packed dp
+    //          staging output; scatter results back after GPU done.
     BatchGpuStats gst{};
     auto gpu0 = std::chrono::steady_clock::now();
-    const bool use_staging = !sc.cpu_ids.empty();
     if (!sc.gpu_queries.empty()) {
-        rank_t* gpu_dp_dst = h_dp_out;
-        rank_t* gpu_k_dst  = h_k_per_query;
+        const val_t* gpu_data_src = need_packing ? sc.gpu_data_packed.data()
+                                                 : h_data;
+        rank_t*      gpu_dp_dst   = h_dp_out;
+        rank_t*      gpu_k_dst    = h_k_per_query;
 
-        if (use_staging) {
-            int gpu_dp_extent = 0;
-            for (const auto& qd : sc.gpu_queries) {
-                int e = qd.dp_offset + qd.n;
-                if (e > gpu_dp_extent) gpu_dp_extent = e;
-            }
-            if (sc.gpu_dp_staging.size() < static_cast<std::size_t>(gpu_dp_extent))
-                sc.gpu_dp_staging.resize(gpu_dp_extent);
+        if (need_packing) {
+            if (sc.gpu_dp_staging.size() < static_cast<std::size_t>(gpu_dp_cursor))
+                sc.gpu_dp_staging.resize(gpu_dp_cursor);
             if (h_k_per_query &&
                 sc.gpu_k_staging.size() < sc.gpu_queries.size())
                 sc.gpu_k_staging.resize(sc.gpu_queries.size());
@@ -179,7 +207,7 @@ void run_batch_hybrid(const val_t*              h_data,
             gpu_k_dst  = h_k_per_query ? sc.gpu_k_staging.data() : nullptr;
         }
 
-        compute_lis_batch_gpu(h_data,
+        compute_lis_batch_gpu(gpu_data_src,
                               sc.gpu_queries.data(),
                               sc.gpu_queries.size(),
                               gpu_dp_dst,
@@ -191,16 +219,19 @@ void run_batch_hybrid(const val_t*              h_data,
     st.ms_gpu    = std::chrono::duration<double, std::milli>(gpu1 - gpu0).count();
     st.gpu_stats = gst;
 
-    // ---- Phase 4: JOIN CPU driver + SCATTER GPU results (only if staging) ----
+    // ---- Phase 4: JOIN CPU driver + SCATTER GPU results (if packed) ----
     if (cpu_driver.joinable()) cpu_driver.join();
 
-    if (use_staging) {
-        for (std::size_t i = 0; i < sc.gpu_queries.size(); ++i) {
-            const BatchQuery& qd = sc.gpu_queries[i];
-            std::copy(sc.gpu_dp_staging.begin() + qd.dp_offset,
-                      sc.gpu_dp_staging.begin() + qd.dp_offset + qd.n,
-                      h_dp_out + qd.dp_offset);
-        }
+    if (need_packing) {
+        // Scatter each packed-dp slice back to its original position in
+        // h_dp_out. Parallelized across pool for large gpu subsets.
+        pool->parallel_for(sc.gpu_queries.size(), [&](std::size_t i) {
+            const BatchQuery& qd_packed = sc.gpu_queries[i];   // packed offsets
+            const BatchQuery& qd_orig   = h_queries[sc.gpu_orig_q[i]];
+            std::memcpy(h_dp_out + qd_orig.dp_offset,
+                        sc.gpu_dp_staging.data() + qd_packed.dp_offset,
+                        qd_orig.n * sizeof(rank_t));
+        });
         if (h_k_per_query) {
             for (std::size_t gi = 0; gi < sc.gpu_orig_q.size(); ++gi) {
                 h_k_per_query[sc.gpu_orig_q[gi]] = sc.gpu_k_staging[gi];
