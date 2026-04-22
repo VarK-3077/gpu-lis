@@ -8,7 +8,8 @@ BLDDIR := build
 
 # Shared library objects used by every binary.
 LIB_CU_SRCS  := $(SRCDIR)/lis_gpu.cu $(SRCDIR)/batch_gpu.cu
-LIB_CPP_SRCS := $(SRCDIR)/lis_cpu.cpp $(SRCDIR)/batch_hybrid.cpp
+LIB_CPP_SRCS := $(SRCDIR)/lis_cpu.cpp $(SRCDIR)/batch_hybrid.cpp \
+                $(SRCDIR)/pool.cpp
 LIB_OBJS     := $(LIB_CU_SRCS:$(SRCDIR)/%.cu=$(BLDDIR)/%.o) \
                 $(LIB_CPP_SRCS:$(SRCDIR)/%.cpp=$(BLDDIR)/%.o)
 

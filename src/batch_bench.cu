@@ -1,6 +1,7 @@
 #include "batch_gpu.cuh"
 #include "batch_hybrid.h"
 #include "lis_cpu.h"
+#include "pool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <string>
@@ -250,6 +252,20 @@ static VebBatchStats run_veb_batch(const Batch& b,
     return s;
 }
 
+// Persistent thread pool owned by main. First call constructs it;
+// subsequent calls reuse the same workers (no per-call std::thread spawn).
+static lis::PersistentPool* get_cpu_pool(int T) {
+    static std::unique_ptr<lis::PersistentPool> pool;
+    static int pool_T = 0;
+    if (!pool || pool_T != T) {
+        pool.reset();
+        pool = std::unique_ptr<lis::PersistentPool>(
+            new lis::PersistentPool(T));
+        pool_T = T;
+    }
+    return pool.get();
+}
+
 static CpuPoolStats run_cpu_pool(const Batch& b, int T,
                                  std::vector<rank_t>& dp_out,
                                  std::vector<rank_t>& k_out) {
@@ -257,23 +273,14 @@ static CpuPoolStats run_cpu_pool(const Batch& b, int T,
     dp_out.assign(b.dp.size(), 0);
     k_out.assign(b.k.size(), 0);
 
-    std::atomic<size_t> next{0};
+    auto* pool = get_cpu_pool(T);
     auto t0 = std::chrono::steady_clock::now();
-    std::vector<std::thread> pool;
-    pool.reserve(T);
-    for (int t = 0; t < T; ++t) {
-        pool.emplace_back([&]() {
-            while (true) {
-                size_t i = next.fetch_add(1, std::memory_order_relaxed);
-                if (i >= b.queries.size()) return;
-                const BatchQuery& qd = b.queries[i];
-                rank_t kq = compute_lis_seq(b.data.data() + qd.offset, qd.n,
-                                            dp_out.data() + qd.dp_offset);
-                k_out[i] = kq;
-            }
-        });
-    }
-    for (auto& th : pool) th.join();
+    pool->parallel_for(b.queries.size(), [&](std::size_t i) {
+        const BatchQuery& qd = b.queries[i];
+        rank_t kq = compute_lis_seq(b.data.data() + qd.offset, qd.n,
+                                    dp_out.data() + qd.dp_offset);
+        k_out[i] = kq;
+    });
     auto t1 = std::chrono::steady_clock::now();
     s.ms_total = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return s;
@@ -415,33 +422,41 @@ int main(int argc, char** argv) {
     };
 
     if (cfg == Config::Gpu || cfg == Config::All) {
-        Batch bg = b;
-        bg.dp.assign(b.dp.size(), 0);
-        bg.k.assign(b.k.size(), 0);
+        // Fresh output buffers; reuse input/queries from `b` (no copy).
+        std::vector<rank_t> dp_gpu(b.dp.size(), 0);
+        std::vector<rank_t> k_gpu(b.k.size(),  0);
         BatchGpuStats stats{};
-        compute_lis_batch_gpu(bg.data.data(), bg.queries.data(),
-                              bg.queries.size(), bg.dp.data(), bg.k.data(),
+        // Wall-clock for apples-to-apples with hybrid (hybrid also uses
+        // wall-clock). compute_lis_batch_gpu's internal ms_total is CUDA-
+        // event-only and excludes cudaMalloc/free, H2D staging, etc.
+        auto t0 = std::chrono::steady_clock::now();
+        compute_lis_batch_gpu(b.data.data(), b.queries.data(),
+                              b.queries.size(), dp_gpu.data(), k_gpu.data(),
                               gpu_opt, &stats);
+        auto t1 = std::chrono::steady_clock::now();
+        double ms_wall =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
         bool ok = true;
         if (do_verify) {
-            Batch tmp = b; tmp.dp = bg.dp; tmp.k = bg.k;
+            Batch tmp = b; tmp.dp = dp_gpu; tmp.k = k_gpu;
             ok = verify_tier1(tmp);
             any_fail |= !ok;
         }
-        double kmean; rank_t kmax; k_stats(bg.k, kmean, kmax);
+        double kmean; rank_t kmax; k_stats(k_gpu, kmean, kmax);
         const char* label = gpu_opt.use_grid_strided ? "gpu-grid" : "gpu-pers";
         const char* mode  = gpu_opt.use_grid_strided ? "grid-strided" : "persistent";
         if (csv) {
-            Row r{ label, stats.ms_total, stats.ms_kernel, stats.ms_h2d,
+            Row r{ label, ms_wall, stats.ms_kernel, stats.ms_h2d,
                    stats.ms_d2h, 0.0, 0.0, 0.0, 0, Q, 0.0,
                    stats.tile, mode, kmean, kmax, verify_status(ok) };
             emit_csv(r);
         } else {
-            double qps = stats.ms_total > 0 ? 1000.0 * Q / stats.ms_total : 0;
-            print_line(label, stats.ms_total, qps);
-            std::printf("               h2d=%.3f kernel=%.3f d2h=%.3f ctas=%d tile=%d\n",
+            double qps = ms_wall > 0 ? 1000.0 * Q / ms_wall : 0;
+            print_line(label, ms_wall, qps);
+            std::printf("               h2d=%.3f kernel=%.3f d2h=%.3f"
+                        " event_total=%.3f  ctas=%d tile=%d\n",
                         stats.ms_h2d, stats.ms_kernel, stats.ms_d2h,
-                        stats.num_ctas, stats.tile);
+                        stats.ms_total, stats.num_ctas, stats.tile);
             if (do_verify) std::printf("    verify: %s\n", ok ? "OK" : "FAIL");
         }
     }
