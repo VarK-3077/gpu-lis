@@ -1,3 +1,6 @@
 references/*
 results/*
 results.csv
+build/*
+batch_bench
+bench_lis
