@@ -7,11 +7,10 @@
 #SBATCH --output=output_bench.log
 #SBATCH --error=error_bench.log
 #SBATCH --account=dlcv2025
-#SBATCH --time=06:00:00
+#SBATCH --time=12:00:00
 
-# NOTE: intentionally NOT using `set -e` around the sweep loop. The sweep
-# probes pathological inputs; if one cell fails (OOM, walltime-guard, etc.)
-# we want the rest of the cells to still run.
+# NOTE: intentionally NOT using `set -e` around the sweep loop. Pathological
+# cells may OOM or run long; we don't want one bad cell to kill the rest.
 set -uo pipefail
 
 module load cuda 2>/dev/null || true
@@ -25,12 +24,12 @@ nvidia-smi || true
 "$NVCC" --version | head -4
 g++ --version | head -1
 
-# --- Build our GPU bench ---
+# --- Build GPU bench ---
 set -e
 make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" clean
 make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" -j
 
-# --- Build the vEB (nLogn-LIS) binary ---
+# --- Build vEB (nLogn-LIS) binary ---
 VEB_DIR="$HOME/gpu-lis/nLogn-LIS"
 VEB_BIN="$VEB_DIR/weighted_lis"
 pushd "$VEB_DIR" >/dev/null
@@ -46,13 +45,15 @@ TAU=${TAU:-4096}
 CSV=${CSV:-results.csv}
 TMPDIR=${TMPDIR:-/tmp}
 
+# 72 threads = 36 physical cores × 2 HT. Hyperthreading usually doesn't
+# double memory-bound throughput but user asked for it explicitly.
 export OMP_NESTED=true
 export OMP_MAX_ACTIVE_LEVELS=4
-export OMP_NUM_THREADS=${OMP_NUM_THREADS:-36}
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-72}
 export OMP_PROC_BIND=${OMP_PROC_BIND:-close}
-export OMP_PLACES=${OMP_PLACES:-cores}
+export OMP_PLACES=${OMP_PLACES:-threads}
 
-# --- Verify that 36 threads are actually spawned by an OpenMP binary ---
+# --- Verify thread count ---
 cat > /tmp/_omp_check_$$.cpp <<'EOF'
 #include <omp.h>
 #include <cstdio>
@@ -85,35 +86,49 @@ run_cell() {
     return $rc
 }
 
-# Correctness sanity at small n (these go to stdout, not CSV).
+# ---- Sanity (stdout, not CSV) ----
 echo "=== sanity ===" >&2
 for p in random reverse near; do
     "$BIN" -n 10000 -p "$p" -r 3 --seq --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
 done
 "$BIN" -n 10000 -p range -k 100 -r 3 --seq --verify --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
 
-# Main sweep. We run each cell independently and never abort on failure.
-# n=1e8 is dropped for sorted/near (CPU fallback on 10^8 elements takes
-# tens of seconds per repeat -- interesting for the write-up but too slow
-# to finish in a reasonable walltime budget). Kept for random/reverse
-# where GPU handles it quickly.
+# ---- Main sweep ----
+# n=1e9 additions: skip vEB (file I/O of a ~10 GB text input is prohibitive
+# via our current run_veb) and sorted/near (CPU patience-sort on 1e9 takes
+# ~10 min per run). Keep them at 1e8 though — user asked for that coverage.
+# REPS scales down with n so we don't blow walltime.
 echo "=== main sweep ===" >&2
-for n in 10000 100000 1000000 10000000 100000000; do
+for n in 10000 100000 1000000 10000000 100000000 1000000000; do
+    # Per-cell reps: fewer for big n
+    if   [[ "$n" -ge 1000000000 ]]; then CELL_REPS=1
+    elif [[ "$n" -ge 100000000  ]]; then CELL_REPS=2
+    else                                 CELL_REPS=$REPS
+    fi
+
     for p in random reverse sorted near; do
-        # Skip expensive cells at the biggest n.
-        if [[ "$n" == "100000000" && ( "$p" == "sorted" || "$p" == "near" ) ]]; then
-            echo "[$(date +%H:%M:%S)] SKIP  n=$n p=$p (fallback too slow at this scale)" >&2
+        # At n=1e9 sorted/near would run CPU patience on 1e9 elements ≈ 10 min.
+        # Skip to keep walltime in budget.
+        if [[ "$n" == "1000000000" && ( "$p" == "sorted" || "$p" == "near" ) ]]; then
+            echo "[$(date +%H:%M:%S)] SKIP n=$n p=$p (fallback too slow)" >&2
             continue
         fi
+
+        # vEB shell-out skip at n=1e9: 10 GB text I/O.
+        VEB_ARG="--veb-bin $VEB_BIN --tmpdir $TMPDIR"
+        if [[ "$n" == "1000000000" ]]; then VEB_ARG=""; fi
+
         run_cell "n=$n p=$p" \
-            -n "$n" -p "$p" -r "$REPS" --tau "$TAU" --csv --seq \
-            --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
+            -n "$n" -p "$p" -r "$CELL_REPS" --tau "$TAU" --csv --seq \
+            $VEB_ARG
     done
     for kfrac in 10 100 1000 10000; do
         k=$(( n < kfrac ? n : kfrac ))
+        VEB_ARG="--veb-bin $VEB_BIN --tmpdir $TMPDIR"
+        if [[ "$n" == "1000000000" ]]; then VEB_ARG=""; fi
         run_cell "n=$n p=range k=$k" \
-            -n "$n" -p range -k "$k" -r "$REPS" --tau "$TAU" --csv --seq \
-            --veb-bin "$VEB_BIN" --tmpdir "$TMPDIR"
+            -n "$n" -p range -k "$k" -r "$CELL_REPS" --tau "$TAU" --csv --seq \
+            $VEB_ARG
     done
 done
 

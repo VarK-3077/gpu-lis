@@ -96,20 +96,20 @@ rank_t compute_lis_gpu(const val_t* input, size_t n, rank_t* dp_out,
 
     // Double-buffered packed active array (val in .x, idx in .y). We avoid
     // a separate keep[] buffer — flag is computed on the fly inside CUB's
-    // select via a transform iterator.
+    // select via a transform iterator. For H2D we stage the user's input
+    // through d_pmin (same size val_t[n]) to avoid a 4th n-sized buffer;
+    // d_pmin will be overwritten by the first InclusiveScan anyway.
     int2*   d_act     = nullptr;
     int2*   d_tmp     = nullptr;
     val_t*  d_pmin    = nullptr;
-    val_t*  d_src_val = nullptr;    // staging for H2D of user's input
     rank_t* d_dp      = nullptr;
     int*    d_nsel    = nullptr;
 
-    CUDA_OK(cudaMalloc(&d_act,     n * sizeof(int2)));
-    CUDA_OK(cudaMalloc(&d_tmp,     n * sizeof(int2)));
-    CUDA_OK(cudaMalloc(&d_pmin,    n * sizeof(val_t)));
-    CUDA_OK(cudaMalloc(&d_src_val, n * sizeof(val_t)));
-    CUDA_OK(cudaMalloc(&d_dp,      n * sizeof(rank_t)));
-    CUDA_OK(cudaMalloc(&d_nsel,    sizeof(int)));
+    CUDA_OK(cudaMalloc(&d_act,  n * sizeof(int2)));
+    CUDA_OK(cudaMalloc(&d_tmp,  n * sizeof(int2)));
+    CUDA_OK(cudaMalloc(&d_pmin, n * sizeof(val_t)));
+    CUDA_OK(cudaMalloc(&d_dp,   n * sizeof(rank_t)));
+    CUDA_OK(cudaMalloc(&d_nsel, sizeof(int)));
     CUDA_OK(cudaMemsetAsync(d_dp, 0, n * sizeof(rank_t), stream));
 
     // ---- CUB temp-storage sizing ----
@@ -134,13 +134,13 @@ rank_t compute_lis_gpu(const val_t* input, size_t n, rank_t* dp_out,
     CUDA_OK(cudaEventCreate(&ev_d2h_done));
     CUDA_OK(cudaEventRecord(ev_start, stream));
 
-    // ---- H2D + pack into int2 ----
-    CUDA_OK(cudaMemcpyAsync(d_src_val, input, n * sizeof(val_t),
+    // ---- H2D + pack into int2 (staging through d_pmin) ----
+    CUDA_OK(cudaMemcpyAsync(d_pmin, input, n * sizeof(val_t),
                             cudaMemcpyHostToDevice, stream));
     {
         constexpr int bs = 256;
         int gs = static_cast<int>(std::min<size_t>((n + bs - 1) / bs, 65535));
-        init_pair_kernel<<<gs, bs, 0, stream>>>(d_src_val, d_act, n);
+        init_pair_kernel<<<gs, bs, 0, stream>>>(d_pmin, d_act, n);
     }
     CUDA_OK(cudaEventRecord(ev_h2d_done, stream));
 
@@ -277,7 +277,6 @@ rank_t compute_lis_gpu(const val_t* input, size_t n, rank_t* dp_out,
     cudaFree(d_act);
     cudaFree(d_tmp);
     cudaFree(d_pmin);
-    cudaFree(d_src_val);
     cudaFree(d_dp);
     cudaFree(d_nsel);
     cudaFree(d_tmp_cub);
