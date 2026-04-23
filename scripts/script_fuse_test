@@ -1,0 +1,34 @@
+#!/bin/bash
+#SBATCH --job-name=varshith_fuse_test
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=36
+#SBATCH --gres=gpu:1
+#SBATCH --output=output_fuse_test.log
+#SBATCH --error=error_fuse_test.log
+#SBATCH --account=dlcv2025
+#SBATCH --time=00:30:00
+
+set -uo pipefail
+module load cuda 2>/dev/null || true
+export PATH=/usr/local/cuda/bin:${PATH:-}
+export OMP_NUM_THREADS=36
+
+cd "$HOME/gpu-lis"
+nvidia-smi | head -8
+
+BIN=./bench_lis
+
+echo "=== fused single-query speedup vs seq on A5000 ==="
+for args in \
+  "-n 10000000 -p range -k 10" \
+  "-n 10000000 -p range -k 100" \
+  "-n 10000000 -p range -k 1000" \
+  "-n 10000000 -p random" \
+  "-n 100000000 -p range -k 10" \
+  "-n 100000000 -p range -k 100" \
+  "-n 100000000 -p range -k 1000" \
+  "-n 100000000 -p random"; do
+    echo "--- $args ---"
+    $BIN $args -r 3 --seq
+done
