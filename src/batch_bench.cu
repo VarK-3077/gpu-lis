@@ -3,6 +3,8 @@
 #include "lis_cpu.h"
 #include "pool.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -19,6 +21,29 @@
 #include <vector>
 
 using namespace lis;
+
+// One-shot warm-up so the first timed GPU/hybrid call doesn't eat CUDA
+// context init (~500-1000 ms cold) + module loader + driver-side JIT.
+// `cudaFree(0)` creates the primary context; a throwaway batch call through
+// the real kernel path primes the allocator, pinned-host-register, and
+// stream-create overhead too. Run only if any selected config touches the
+// GPU; otherwise context init would show up as a bogus delay for CPU-only
+// runs. The dummy batch is 1 query of n=64 random, ignored outputs.
+static void warmup_gpu() {
+    cudaFree(0);
+    std::vector<val_t>      ddata(64);
+    std::vector<rank_t>     ddp(64, 0);
+    std::vector<rank_t>     dk(1, 0);
+    std::vector<BatchQuery> dq{ {0, 64, 0} };
+    std::mt19937_64 rng(1);
+    for (int i = 0; i < 64; ++i) ddata[i] = static_cast<val_t>(i + 1);
+    std::shuffle(ddata.begin(), ddata.end(), rng);
+    BatchGpuOptions opt;
+    opt.chunk_bytes = 0;   // no chunking for single-query warmup
+    opt.num_streams = 1;
+    compute_lis_batch_gpu(ddata.data(), dq.data(), 1,
+                          ddp.data(), dk.data(), opt, nullptr);
+}
 
 // ----- Input generation (mirrors bench.cu; duplicated intentionally to keep
 //       batch_bench self-contained rather than pulling bench.cu into the lib) -----
@@ -361,6 +386,13 @@ int main(int argc, char** argv) {
                      "Got n=%d.\n", n);
         return 1;
     }
+
+    // Warm up CUDA if any selected config will touch the GPU. Must run
+    // before we build the batch (so batch build overlaps nothing) and
+    // definitely before the first timed config block.
+    const bool touches_gpu =
+        (cfg == Config::Gpu || cfg == Config::Hybrid || cfg == Config::All);
+    if (touches_gpu) warmup_gpu();
 
     Batch b = build_batch(Q, n, p, k_target, seed);
 

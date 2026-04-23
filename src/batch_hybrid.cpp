@@ -164,15 +164,18 @@ void run_batch_hybrid(const val_t*              h_data,
                      st.ms_classify);
     }
 
-    // ---- Phase 3a: CPU pool fires asynchronously via the persistent pool.
-    // We want CPU work to run concurrently with the GPU call. parallel_for
-    // is blocking, so we drive it from a helper std::thread while the main
-    // thread dispatches the GPU kernel. The CPU worker threads themselves
-    // are the persistent pool's threads — this helper is just the "coordinator".
-    auto cpu0 = std::chrono::steady_clock::now();
-    std::thread cpu_driver;
+    // ---- Phase 3a: CPU pool fires asynchronously on a helper thread so it
+    // runs concurrently with the GPU call. The helper records its own
+    // inner wall-clock via `cpu_inner_ms` — that is the actual time the CPU
+    // pool spent on patience-sorts, independent of when the main thread
+    // got around to joining. When cpu_ids is empty the helper isn't spawned
+    // at all and cpu_inner_ms stays 0 (previously it was conflated with the
+    // GPU wall, because the bracket ran through the GPU call).
+    double       cpu_inner_ms = 0.0;
+    std::thread  cpu_driver;
     if (!sc.cpu_ids.empty()) {
         cpu_driver = std::thread([&] {
+            auto c0 = std::chrono::steady_clock::now();
             pool->parallel_for(sc.cpu_ids.size(), [&](std::size_t i) {
                 std::size_t      q  = sc.cpu_ids[i];
                 const BatchQuery& qd = h_queries[q];
@@ -180,17 +183,23 @@ void run_batch_hybrid(const val_t*              h_data,
                                            h_dp_out + qd.dp_offset);
                 if (h_k_per_query) h_k_per_query[q] = k;
             });
+            auto c1 = std::chrono::steady_clock::now();
+            cpu_inner_ms =
+                std::chrono::duration<double, std::milli>(c1 - c0).count();
         });
     }
 
-    // ---- Phase 3b: GPU batch (blocking) ----
-    // need_packing decides the fast path:
-    //   false: gpu subset == full batch, original layout. Pass caller's
-    //          h_data / h_dp_out through without copies.
-    //   true:  gpu subset scattered — use packed data input and packed dp
-    //          staging output; scatter results back after GPU done.
+    // ---- Phase 3b: GPU batch (blocking).
+    //   Fast path: if gpu_queries is empty, skip the call entirely — no
+    //   CUDA setup cost paid. Previously we entered compute_lis_batch_gpu
+    //   with num_queries=0 which is a no-op but cheap; safer to bail here.
+    //   need_packing decides input/output layout:
+    //     false: gpu subset == full batch, original layout. Pass caller's
+    //            h_data / h_dp_out through without copies.
+    //     true:  gpu subset scattered — use packed data input and packed dp
+    //            staging output; scatter results back after GPU done.
     BatchGpuStats gst{};
-    auto gpu0 = std::chrono::steady_clock::now();
+    double ms_gpu = 0.0;
     if (!sc.gpu_queries.empty()) {
         const val_t* gpu_data_src = need_packing ? sc.gpu_data_packed.data()
                                                  : h_data;
@@ -207,6 +216,7 @@ void run_batch_hybrid(const val_t*              h_data,
             gpu_k_dst  = h_k_per_query ? sc.gpu_k_staging.data() : nullptr;
         }
 
+        auto gpu0 = std::chrono::steady_clock::now();
         compute_lis_batch_gpu(gpu_data_src,
                               sc.gpu_queries.data(),
                               sc.gpu_queries.size(),
@@ -214,13 +224,15 @@ void run_batch_hybrid(const val_t*              h_data,
                               gpu_k_dst,
                               opt.gpu,
                               &gst);
+        auto gpu1 = std::chrono::steady_clock::now();
+        ms_gpu = std::chrono::duration<double, std::milli>(gpu1 - gpu0).count();
     }
-    auto gpu1 = std::chrono::steady_clock::now();
-    st.ms_gpu    = std::chrono::duration<double, std::milli>(gpu1 - gpu0).count();
+    st.ms_gpu    = ms_gpu;
     st.gpu_stats = gst;
 
     // ---- Phase 4: JOIN CPU driver + SCATTER GPU results (if packed) ----
     if (cpu_driver.joinable()) cpu_driver.join();
+    st.ms_cpu = cpu_inner_ms;
 
     if (need_packing) {
         // Scatter each packed-dp slice back to its original position in
@@ -238,8 +250,6 @@ void run_batch_hybrid(const val_t*              h_data,
             }
         }
     }
-    auto cpu1 = std::chrono::steady_clock::now();
-    st.ms_cpu = std::chrono::duration<double, std::milli>(cpu1 - cpu0).count();
 
     auto wall1 = std::chrono::steady_clock::now();
     st.ms_total = std::chrono::duration<double, std::milli>(wall1 - wall0).count();

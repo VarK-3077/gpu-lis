@@ -4,3 +4,4 @@ results.csv
 build/*
 batch_bench
 bench_lis
+docs/
