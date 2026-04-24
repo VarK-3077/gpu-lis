@@ -274,17 +274,14 @@ int main(int argc, char** argv) {
     std::vector<rank_t> dp_gpu;
     RunResult           rg = time_gpu(input, opt, repeats, dp_gpu);
 
-    // Only run the no-fallback variant if the fallback-enabled run didn't
-    // trigger a fallback. If fallback fired, the no-fallback variant would
-    // grind through O(n^2) rounds on sorted / nearly-sorted inputs and hang.
+    // Always run the no-fallback variant so we can report the raw GPU cost
+    // even on cells that would fallback. Previously we skipped when fallback
+    // fired — producing -1 entries in CSV that made comparisons hard.
     GpuOptions opt_nofb = opt;
     opt_nofb.enable_fallback = false;
     std::vector<rank_t> dp_gpu_nofb;
-    RunResult           rg_nofb{};
-    bool                ran_nofb = (rg.st_best.n_fallback == 0);
-    if (ran_nofb) {
-        rg_nofb = time_gpu(input, opt_nofb, repeats, dp_gpu_nofb);
-    }
+    RunResult           rg_nofb = time_gpu(input, opt_nofb, repeats, dp_gpu_nofb);
+    bool                ran_nofb = true;
 
     bool ok = true;
     if (do_verify) {
