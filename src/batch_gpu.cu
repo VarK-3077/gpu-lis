@@ -68,6 +68,13 @@ __device__ __forceinline__ void process_one_query(
     using ScanVal    = typename LisCub<BLOCK, ITEMS>::ScanVal;
     using ScanInt    = typename LisCub<BLOCK, ITEMS>::ScanInt;
 
+    // Padded-blocked shmem layout: stride = ITEMS+1 per thread. The extra
+    // word skews bank assignment so that `s[tid*STRIDE + j]` for fixed j and
+    // varying tid hits 32 distinct banks (gcd(ITEMS+1, 32) == 1 for
+    // ITEMS ∈ {4, 8}). Dense `s[tid*ITEMS + j]` would alias 4- or 8-way.
+    // Caller provides shmem sized BLOCK * STRIDE.
+    constexpr int STRIDE = ITEMS + 1;
+
     const int tid    = threadIdx.x;
     const int offset = q_offset[qid];
     const int n      = q_n[qid];
@@ -81,10 +88,11 @@ __device__ __forceinline__ void process_one_query(
 
     #pragma unroll
     for (int j = 0; j < ITEMS; ++j) {
-        int pos = tid * ITEMS + j;
-        s_buf_a_val[pos] = th_val[j];
-        s_buf_a_idx[pos] = (pos < n) ? static_cast<idx_t>(pos)
-                                     : static_cast<idx_t>(-1);
+        int pos  = tid * ITEMS + j;
+        int slot = tid * STRIDE + j;
+        s_buf_a_val[slot] = th_val[j];
+        s_buf_a_idx[slot] = (pos < n) ? static_cast<idx_t>(pos)
+                                      : static_cast<idx_t>(-1);
     }
     if (tid == 0) s_n_active = n;
     __syncthreads();
@@ -104,10 +112,11 @@ __device__ __forceinline__ void process_one_query(
         idx_t th_i[ITEMS];
         #pragma unroll
         for (int j = 0; j < ITEMS; ++j) {
-            int pos = tid * ITEMS + j;
-            th_v[j] = (pos < s_n_active) ? s_act_val[pos]
+            int pos  = tid * ITEMS + j;
+            int slot = tid * STRIDE + j;
+            th_v[j] = (pos < s_n_active) ? s_act_val[slot]
                                          : std::numeric_limits<val_t>::max();
-            th_i[j] = (pos < s_n_active) ? s_act_idx[pos]
+            th_i[j] = (pos < s_n_active) ? s_act_idx[slot]
                                          : static_cast<idx_t>(-1);
         }
 
@@ -135,13 +144,17 @@ __device__ __forceinline__ void process_one_query(
         ScanInt(cub_tmp.scan_int).ExclusiveSum(th_keep, th_pos, total_keep);
         __syncthreads();
 
-        // Scatter survivors to tmp buffer (predicated).
+        // Scatter survivors to tmp buffer (predicated). Destination is a
+        // logical position (0..total_keep-1); remap via the padded-blocked
+        // stride to match the gather side. `ITEMS` is a compile-time
+        // power-of-2 so the div/mod fold to shift/mask at -O3.
         #pragma unroll
         for (int j = 0; j < ITEMS; ++j) {
             if (th_keep[j]) {
-                int dst = th_pos[j];
-                s_tmp_val[dst] = th_v[j];
-                s_tmp_idx[dst] = th_i[j];
+                int dst_pos  = th_pos[j];
+                int dst_slot = (dst_pos / ITEMS) * STRIDE + (dst_pos % ITEMS);
+                s_tmp_val[dst_slot] = th_v[j];
+                s_tmp_idx[dst_slot] = th_i[j];
             }
         }
         __syncthreads();
@@ -173,10 +186,12 @@ void batch_lis_kernel_grid(const val_t*  __restrict__ g_data,
 {
     static_assert(BLOCK * ITEMS == TILE, "TILE must equal BLOCK * ITEMS");
 
-    __shared__ val_t s_buf_a_val[TILE];
-    __shared__ idx_t s_buf_a_idx[TILE];
-    __shared__ val_t s_buf_b_val[TILE];
-    __shared__ idx_t s_buf_b_idx[TILE];
+    // Padded-blocked shmem layout; +1 per thread to eliminate bank conflict.
+    constexpr int SHMEM_STRIDE = BLOCK * (ITEMS + 1);
+    __shared__ val_t s_buf_a_val[SHMEM_STRIDE];
+    __shared__ idx_t s_buf_a_idx[SHMEM_STRIDE];
+    __shared__ val_t s_buf_b_val[SHMEM_STRIDE];
+    __shared__ idx_t s_buf_b_idx[SHMEM_STRIDE];
     __shared__ int   s_n_active;
     __shared__ typename LisCub<BLOCK, ITEMS>::Temps cub_tmp;
 
@@ -206,10 +221,12 @@ void batch_lis_kernel_persistent(const val_t*  __restrict__ g_data,
 {
     static_assert(BLOCK * ITEMS == TILE, "TILE must equal BLOCK * ITEMS");
 
-    __shared__ val_t s_buf_a_val[TILE];
-    __shared__ idx_t s_buf_a_idx[TILE];
-    __shared__ val_t s_buf_b_val[TILE];
-    __shared__ idx_t s_buf_b_idx[TILE];
+    // Padded-blocked shmem layout; +1 per thread to eliminate bank conflict.
+    constexpr int SHMEM_STRIDE = BLOCK * (ITEMS + 1);
+    __shared__ val_t s_buf_a_val[SHMEM_STRIDE];
+    __shared__ idx_t s_buf_a_idx[SHMEM_STRIDE];
+    __shared__ val_t s_buf_b_val[SHMEM_STRIDE];
+    __shared__ idx_t s_buf_b_idx[SHMEM_STRIDE];
     __shared__ int   s_n_active;
     __shared__ int   s_base;
     __shared__ typename LisCub<BLOCK, ITEMS>::Temps cub_tmp;
