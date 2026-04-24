@@ -1,0 +1,96 @@
+#!/bin/bash
+#SBATCH --job-name=varshith_batch_diag
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=36
+#SBATCH --gres=gpu:1
+#SBATCH --output=output_batch_diag.log
+#SBATCH --error=error_batch_diag.log
+#SBATCH --account=dlcv2025
+#SBATCH --time=01:00:00
+#SBATCH --nodelist=node[5-8]
+
+# Diagnostic run on nodes 5-8 to:
+#  1. Reproduce the sorted n=1024 Q=1000 88ms-overhead anomaly from node1
+#  2. Test gpu-pers vs hybrid-force-gpu (same compute, different call path)
+#  3. Probe Q scaling so we can see at what point GPU setup amortizes
+set -uo pipefail
+
+module load cuda 2>/dev/null || true
+export PATH=/usr/local/cuda/bin:${PATH:-}
+export LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}
+NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
+
+cd "$HOME/gpu-lis"
+
+hostname
+nvidia-smi | head -8
+"$NVCC" --version | head -4
+
+# Build fresh
+set -e
+make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" clean
+make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" -j
+set +e
+
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-32}
+export OMP_PROC_BIND=close
+export OMP_PLACES=cores
+
+BIN=./batch_bench
+CSV=${CSV:-results_batch_diag.csv}
+
+"$BIN" --csv-header > "$CSV"
+
+run_cell() {
+    local label="$1"; shift
+    local t0=$(date +%s)
+    echo "[$(date +%H:%M:%S)] START $label" >&2
+    "$BIN" "$@" >> "$CSV"
+    local rc=$?
+    local t1=$(date +%s)
+    echo "[$(date +%H:%M:%S)] END   $label  rc=$rc  elapsed=$((t1 - t0))s" >&2
+    return $rc
+}
+
+# --- Part A: Reproduce the sorted/near anomaly at Q=1000, n=1024 ---
+echo "=== Part A: anomaly repro at Q=1000 ===" >&2
+for p in random sorted near reverse; do
+    for cfg in gpu cpu hybrid; do
+        run_cell "A  Q=1000 n=1024 p=$p cfg=$cfg" \
+            --num-queries 1000 --n 1024 --pattern "$p" \
+            --config "$cfg" --csv --streams 2
+    done
+    # hybrid force-gpu: same path as gpu-pers but through hybrid machinery
+    run_cell "A  Q=1000 n=1024 p=$p cfg=hybrid-force-gpu" \
+        --num-queries 1000 --n 1024 --pattern "$p" \
+        --config hybrid --force-gpu --csv --streams 2
+done
+
+# --- Part B: Q scaling — where does GPU setup amortize? ---
+echo "=== Part B: Q scaling random n=1024 ===" >&2
+for Q in 1000 10000 100000 1000000; do
+    for cfg in gpu cpu hybrid; do
+        run_cell "B  Q=$Q n=1024 random cfg=$cfg" \
+            --num-queries "$Q" --n 1024 --pattern random \
+            --config "$cfg" --csv --streams 2
+    done
+done
+
+# --- Part C: GPU-only on sorted/near at scale (probe raw GPU perf) ---
+echo "=== Part C: GPU-only at scale on sorted/near ===" >&2
+for Q in 10000 100000; do
+    for p in sorted near; do
+        run_cell "C  Q=$Q n=1024 p=$p force-gpu" \
+            --num-queries "$Q" --n 1024 --pattern "$p" \
+            --config hybrid --force-gpu --csv --streams 2
+        run_cell "C  Q=$Q n=1024 p=$p cpu-pool" \
+            --num-queries "$Q" --n 1024 --pattern "$p" \
+            --config cpu --csv
+    done
+done
+
+echo "=== done at $(date +%H:%M:%S) ===" >&2
+wc -l "$CSV"
+echo "--- results_batch_diag.csv head ---"
+head -5 "$CSV"
