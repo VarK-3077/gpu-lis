@@ -1,0 +1,78 @@
+#!/bin/bash
+#SBATCH --job-name=varshith_nsys
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=36
+#SBATCH --gres=gpu:1
+#SBATCH --output=output_nsys.log
+#SBATCH --error=error_nsys.log
+#SBATCH --account=dlcv2025
+#SBATCH --time=00:45:00
+
+set -uo pipefail
+
+module load cuda 2>/dev/null || true
+export PATH=/usr/local/cuda/bin:${PATH:-}
+export LD_LIBRARY_PATH=/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}
+NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
+NSYS=${NSYS:-$(command -v nsys || echo /usr/local/cuda/bin/nsys)}
+
+cd "$HOME/gpu-lis"
+
+nvidia-smi | head -8
+"$NVCC" --version | head -4
+"$NSYS" --version 2>&1 | head -3 || { echo "nsys not found at $NSYS" >&2; exit 1; }
+
+# Build
+set -e
+make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" clean
+make NVCC="$NVCC" NVCC_ARCH="-arch=sm_86" -j
+set +e
+
+BIN=./bench_lis
+OUTDIR=${OUTDIR:-$HOME/gpu-lis/nsys_out}
+mkdir -p "$OUTDIR"
+
+# Pin CPU threads so --seq baseline is consistent.
+export OMP_NUM_THREADS=1
+export OMP_PROC_BIND=close
+export OMP_PLACES=cores
+
+# ---- Plain runs (prints to stdout/stderr logs) ----
+# --tau 0 disables fallback; we want the raw GPU path timed in isolation.
+echo "===== Cell 1: n=1e7 random ====="
+$BIN -n 10000000 -p random -r 3 --tau 0 --seq
+
+echo "===== Cell 2: n=1e7 range k=1000 ====="
+$BIN -n 10000000 -p range -k 1000 -r 3 --tau 0 --seq
+
+echo "===== Cell 3: n=1e8 random ====="
+$BIN -n 100000000 -p random -r 2 --tau 0 --seq
+
+# ---- nsys profiles: three cells, 1 rep each to keep trace size manageable ----
+echo "===== nsys profile: Cell 1 ====="
+"$NSYS" profile --stats=true -o "$OUTDIR/r1e7" -f true \
+    -t cuda,nvtx,osrt --cuda-memory-usage=true \
+    $BIN -n 10000000 -p random -r 1 --tau 0
+
+echo "===== nsys profile: Cell 2 ====="
+"$NSYS" profile --stats=true -o "$OUTDIR/k1e3" -f true \
+    -t cuda,nvtx,osrt --cuda-memory-usage=true \
+    $BIN -n 10000000 -p range -k 1000 -r 1 --tau 0
+
+echo "===== nsys profile: Cell 3 ====="
+"$NSYS" profile --stats=true -o "$OUTDIR/r1e8" -f true \
+    -t cuda,nvtx,osrt --cuda-memory-usage=true \
+    $BIN -n 100000000 -p random -r 1 --tau 0
+
+# ---- Stats summaries (per-kernel, per-memcpy, per-API) ----
+for tag in r1e7 k1e3 r1e8; do
+    echo ""
+    echo "===== STATS: $tag ====="
+    "$NSYS" stats \
+        --report gpukernsum,gpumemtimesum,cudaapisum \
+        "$OUTDIR/${tag}.nsys-rep" 2>&1
+done
+
+echo "===== done at $(date +%H:%M:%S) ====="
+ls -la "$OUTDIR"
