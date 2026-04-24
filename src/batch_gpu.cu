@@ -285,7 +285,38 @@ struct ChunkBuf {
     int*         h_n_pin     = nullptr;
     int*         h_dp_off_pin = nullptr;
     bool         in_flight   = false;
+
+    // Allocated sizes so the persistent pool can reuse without realloc when the
+    // next call's needs are smaller.
+    size_t       cap_chunk_Q = 0;
+    int          cap_tile    = 0;
+    bool         cap_has_k   = false;
 };
+
+// Persistent state kept across compute_lis_batch_gpu calls. First call
+// allocates streams, device buffers, pinned host buffers; subsequent calls
+// reuse them (growing monotonically if a larger allocation is needed).
+// Host-register caching: we remember the last `h_data`/`h_dp_out`/
+// `h_k_per_query` pointers we registered, and if the same pointer with
+// size <= previously-registered is passed, we skip cudaHostRegister.
+// Teardown relies on process exit.
+struct PersistentBatchState {
+    std::vector<ChunkBuf> bufs;
+    int           num_streams = 0;
+
+    struct RegEntry {
+        const void* ptr     = nullptr;
+        size_t      bytes   = 0;
+    };
+    RegEntry reg_data;
+    RegEntry reg_dp;
+    RegEntry reg_k;
+};
+
+static PersistentBatchState& get_persistent_state() {
+    static PersistentBatchState state;
+    return state;
+}
 
 // Estimate per-query device memory footprint. Used to derive chunk size.
 static inline std::size_t per_query_bytes(int tile) {
@@ -363,33 +394,85 @@ void compute_lis_batch_gpu(const val_t*      h_data,
                      opt.use_grid_strided ? "grid-strided" : "persistent");
     }
 
-    // ---- Allocate ping-pong buffers (one per stream), sized for max chunk ----
-    std::vector<ChunkBuf> bufs(num_streams);
-    for (auto& b : bufs) {
-        // Non-blocking stream: doesn't implicitly synchronize with the NULL
-        // default stream. Required for real pipelining — cudaStreamCreate()
-        // alone creates a blocking stream.
-        CUDA_OK(cudaStreamCreateWithFlags(&b.stream, cudaStreamNonBlocking));
-        CUDA_OK(cudaMalloc(&b.d_data,     sizeof(val_t)  * max_chunk_Q * chosen_tile));
-        CUDA_OK(cudaMalloc(&b.d_q_offset, sizeof(int)    * max_chunk_Q));
-        CUDA_OK(cudaMalloc(&b.d_q_n,      sizeof(int)    * max_chunk_Q));
-        CUDA_OK(cudaMalloc(&b.d_q_dp_off, sizeof(int)    * max_chunk_Q));
-        CUDA_OK(cudaMalloc(&b.d_dp,       sizeof(rank_t) * max_chunk_Q * chosen_tile));
-        if (h_k_per_query)
-            CUDA_OK(cudaMalloc(&b.d_k,    sizeof(rank_t) * max_chunk_Q));
-        CUDA_OK(cudaMalloc(&b.d_counter,  sizeof(int)));
-
-        // Pinned host SoA staging — required for truly async H2D.
-        CUDA_OK(cudaMallocHost(&b.h_off_pin,    sizeof(int) * max_chunk_Q));
-        CUDA_OK(cudaMallocHost(&b.h_n_pin,      sizeof(int) * max_chunk_Q));
-        CUDA_OK(cudaMallocHost(&b.h_dp_off_pin, sizeof(int) * max_chunk_Q));
+    // ---- Get/grow persistent ping-pong buffers (one per stream). ----
+    // Only realloc when current needs exceed prior-allocated sizes (grow-only).
+    PersistentBatchState& ps = get_persistent_state();
+    if (static_cast<int>(ps.bufs.size()) != num_streams) {
+        // Tear down old streams/bufs that won't be reused at the new size
+        // (usually this branch only fires once per process on the very first
+        // call). cudaFree(nullptr) is a no-op, so we don't need to null-check.
+        for (auto& b : ps.bufs) {
+            if (b.stream) cudaStreamDestroy(b.stream);
+            cudaFree(b.d_data);      cudaFree(b.d_q_offset);
+            cudaFree(b.d_q_n);       cudaFree(b.d_q_dp_off);
+            cudaFree(b.d_dp);        cudaFree(b.d_k);
+            cudaFree(b.d_counter);
+            cudaFreeHost(b.h_off_pin);
+            cudaFreeHost(b.h_n_pin);
+            cudaFreeHost(b.h_dp_off_pin);
+        }
+        ps.bufs.assign(num_streams, ChunkBuf{});
+        ps.num_streams = num_streams;
     }
 
-    // ---- Page-lock caller's host buffers so cudaMemcpyAsync is truly async.
-    // Without pinning, H2D from unpinned host memory falls back to
-    // synchronous behavior inside CUDA, which kills pipelining. We register
-    // once for the whole batch and unregister at the end — cheaper than
-    // per-chunk register calls.
+    for (auto& b : ps.bufs) {
+        if (!b.stream) {
+            CUDA_OK(cudaStreamCreateWithFlags(&b.stream,
+                                              cudaStreamNonBlocking));
+            CUDA_OK(cudaMalloc(&b.d_counter, sizeof(int)));
+        }
+
+        const bool grow_chunk =
+            b.cap_chunk_Q < max_chunk_Q || b.cap_tile < chosen_tile;
+        if (grow_chunk) {
+            // Free old before realloc — we don't bother holding onto two
+            // copies. At Q scale increases this happens once (rare).
+            cudaFree(b.d_data);      b.d_data      = nullptr;
+            cudaFree(b.d_q_offset);  b.d_q_offset  = nullptr;
+            cudaFree(b.d_q_n);       b.d_q_n       = nullptr;
+            cudaFree(b.d_q_dp_off);  b.d_q_dp_off  = nullptr;
+            cudaFree(b.d_dp);        b.d_dp        = nullptr;
+            cudaFreeHost(b.h_off_pin);    b.h_off_pin    = nullptr;
+            cudaFreeHost(b.h_n_pin);      b.h_n_pin      = nullptr;
+            cudaFreeHost(b.h_dp_off_pin); b.h_dp_off_pin = nullptr;
+
+            CUDA_OK(cudaMalloc(&b.d_data,     sizeof(val_t)  * max_chunk_Q * chosen_tile));
+            CUDA_OK(cudaMalloc(&b.d_q_offset, sizeof(int)    * max_chunk_Q));
+            CUDA_OK(cudaMalloc(&b.d_q_n,      sizeof(int)    * max_chunk_Q));
+            CUDA_OK(cudaMalloc(&b.d_q_dp_off, sizeof(int)    * max_chunk_Q));
+            CUDA_OK(cudaMalloc(&b.d_dp,       sizeof(rank_t) * max_chunk_Q * chosen_tile));
+
+            CUDA_OK(cudaMallocHost(&b.h_off_pin,    sizeof(int) * max_chunk_Q));
+            CUDA_OK(cudaMallocHost(&b.h_n_pin,      sizeof(int) * max_chunk_Q));
+            CUDA_OK(cudaMallocHost(&b.h_dp_off_pin, sizeof(int) * max_chunk_Q));
+
+            b.cap_chunk_Q = max_chunk_Q;
+            b.cap_tile    = chosen_tile;
+        }
+
+        // d_k is conditional on h_k_per_query being provided. Track whether
+        // we've allocated it; reallocate if caller toggles k on/off.
+        const bool need_k = (h_k_per_query != nullptr);
+        if (need_k && (!b.cap_has_k || b.cap_chunk_Q > 0 && !b.d_k)) {
+            if (!b.d_k)
+                CUDA_OK(cudaMalloc(&b.d_k, sizeof(rank_t) * b.cap_chunk_Q));
+            b.cap_has_k = true;
+        } else if (need_k && b.d_k == nullptr) {
+            CUDA_OK(cudaMalloc(&b.d_k, sizeof(rank_t) * b.cap_chunk_Q));
+            b.cap_has_k = true;
+        }
+        // NOTE: we don't free d_k when the caller stops using it — cheap to
+        // keep around and avoids reallocation thrash.
+
+        b.in_flight = false;
+    }
+    std::vector<ChunkBuf>& bufs = ps.bufs;
+
+    // ---- Host-register caller's h_data / h_dp_out / h_k_per_query, with a
+    // small cache that skips cudaHostRegister when the SAME pointer with a
+    // size <= previously-registered was used on a prior call. Caller is
+    // expected to keep these buffers alive across calls; if they free
+    // and reallocate, the pointer changes and we re-register.
     std::size_t h_data_bytes = 0;
     std::size_t h_dp_bytes   = 0;
     for (size_t q = 0; q < num_queries; ++q) {
@@ -403,22 +486,27 @@ void compute_lis_batch_gpu(const val_t*      h_data,
     h_dp_bytes   *= sizeof(rank_t);
     std::size_t h_k_bytes = h_k_per_query ? sizeof(rank_t) * num_queries : 0;
 
-    bool data_registered = false, dp_registered = false, k_registered = false;
-    if (h_data_bytes > 0 &&
-        cudaHostRegister(const_cast<val_t*>(h_data), h_data_bytes,
-                         cudaHostRegisterDefault) == cudaSuccess)
-        data_registered = true;
-    if (h_dp_bytes > 0 &&
-        cudaHostRegister(h_dp_out, h_dp_bytes, cudaHostRegisterDefault)
-            == cudaSuccess)
-        dp_registered = true;
-    if (h_k_bytes > 0 &&
-        cudaHostRegister(h_k_per_query, h_k_bytes, cudaHostRegisterDefault)
-            == cudaSuccess)
-        k_registered = true;
-    // clear any error from a failed register — we silently fall back to
-    // unpinned (slower but correct).
-    cudaGetLastError();
+    auto maybe_register = [](PersistentBatchState::RegEntry& entry,
+                             const void* ptr, std::size_t bytes) {
+        if (ptr == nullptr || bytes == 0) return;
+        if (entry.ptr == ptr && entry.bytes >= bytes) return;  // cached
+        if (entry.ptr != nullptr && entry.ptr != ptr) {
+            // Different pointer than last time — unregister old one so we
+            // don't leak locked pages.
+            cudaHostUnregister(const_cast<void*>(entry.ptr));
+            entry.ptr = nullptr; entry.bytes = 0;
+        }
+        if (cudaHostRegister(const_cast<void*>(ptr), bytes,
+                             cudaHostRegisterDefault) == cudaSuccess) {
+            entry.ptr   = ptr;
+            entry.bytes = bytes;
+        } else {
+            cudaGetLastError();
+        }
+    };
+    maybe_register(ps.reg_data, h_data,        h_data_bytes);
+    maybe_register(ps.reg_dp,   h_dp_out,      h_dp_bytes);
+    maybe_register(ps.reg_k,    h_k_per_query, h_k_bytes);
 
     cudaEvent_t ev_start, ev_end;
     CUDA_OK(cudaEventCreate(&ev_start));
@@ -552,25 +640,12 @@ void compute_lis_batch_gpu(const val_t*      h_data,
     st.num_ctas  = grid_reported;
 
     // ---- Cleanup ----
-    if (data_registered) cudaHostUnregister(const_cast<val_t*>(h_data));
-    if (dp_registered)   cudaHostUnregister(h_dp_out);
-    if (k_registered)    cudaHostUnregister(h_k_per_query);
+    // Streams, device buffers, pinned host staging, and host-register state
+    // persist across calls (see PersistentBatchState). We only tear down
+    // per-call event objects here.
     for (auto e : chunk_events) cudaEventDestroy(e);
     cudaEventDestroy(ev_start);
     cudaEventDestroy(ev_end);
-    for (auto& b : bufs) {
-        cudaFree(b.d_data);
-        cudaFree(b.d_q_offset);
-        cudaFree(b.d_q_n);
-        cudaFree(b.d_q_dp_off);
-        cudaFree(b.d_dp);
-        if (b.d_k) cudaFree(b.d_k);
-        cudaFree(b.d_counter);
-        cudaFreeHost(b.h_off_pin);
-        cudaFreeHost(b.h_n_pin);
-        cudaFreeHost(b.h_dp_off_pin);
-        cudaStreamDestroy(b.stream);
-    }
 
     if (stats) *stats = st;
 }
