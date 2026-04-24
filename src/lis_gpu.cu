@@ -104,12 +104,21 @@ rank_t compute_lis_gpu(const val_t* input, size_t n, rank_t* dp_out,
     val_t*  d_pmin    = nullptr;
     rank_t* d_dp      = nullptr;
     int*    d_nsel    = nullptr;
+    // Pinned host int for per-round count readback. With an UNPINNED dst,
+    // `cudaMemcpyAsync(&new_active, d_nsel, sizeof(int), DtoH, stream)` falls
+    // back to a synchronous transfer inside CUDA (the driver has to bounce
+    // through an internal pinned buffer and must fully drain the stream to
+    // keep the semantics right). On large k that serialization dominated
+    // wall-clock. With a pinned dst it stays async and the per-round sync
+    // point collapses to a single cudaStreamSynchronize.
+    int*    h_nsel    = nullptr;
 
     CUDA_OK(cudaMalloc(&d_act,  n * sizeof(int2)));
     CUDA_OK(cudaMalloc(&d_tmp,  n * sizeof(int2)));
     CUDA_OK(cudaMalloc(&d_pmin, n * sizeof(val_t)));
     CUDA_OK(cudaMalloc(&d_dp,   n * sizeof(rank_t)));
     CUDA_OK(cudaMalloc(&d_nsel, sizeof(int)));
+    CUDA_OK(cudaMallocHost(&h_nsel, sizeof(int)));
     CUDA_OK(cudaMemsetAsync(d_dp, 0, n * sizeof(rank_t), stream));
 
     // ---- CUB temp-storage sizing ----
@@ -182,10 +191,10 @@ rank_t compute_lis_gpu(const val_t* input, size_t n, rank_t* dp_out,
         cub::DeviceSelect::Flagged(d_tmp_cub, sel_b, d_act, flag_iter, d_tmp,
                                    d_nsel, static_cast<int>(n_active), stream);
 
-        int new_active = 0;
-        CUDA_OK(cudaMemcpyAsync(&new_active, d_nsel, sizeof(int),
+        CUDA_OK(cudaMemcpyAsync(h_nsel, d_nsel, sizeof(int),
                                 cudaMemcpyDeviceToHost, stream));
         CUDA_OK(cudaStreamSynchronize(stream));
+        int new_active = *h_nsel;
 
         size_t removed = n_active - static_cast<size_t>(new_active);
         if (opt.verbose >= 2) {
@@ -279,6 +288,7 @@ rank_t compute_lis_gpu(const val_t* input, size_t n, rank_t* dp_out,
     cudaFree(d_pmin);
     cudaFree(d_dp);
     cudaFree(d_nsel);
+    cudaFreeHost(h_nsel);
     cudaFree(d_tmp_cub);
 
     if (stats) *stats = st;
