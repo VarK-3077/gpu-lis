@@ -14,6 +14,11 @@ struct BatchHybridOptions {
     // Number of random pairs sampled per query to estimate sortedness.
     int   sample_pairs    = 32;
 
+    // If true, skip the classifier entirely and send every query to GPU.
+    // Useful for probing raw GPU throughput on cells where the classifier
+    // would otherwise route most work to CPU (sorted, near-sorted patterns).
+    bool  force_gpu       = false;
+
     int   num_cpu_threads = 32;
 
     BatchGpuOptions gpu;

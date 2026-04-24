@@ -179,6 +179,7 @@ static void usage(const char* prog) {
         "  --tau-n-min N        hybrid: min n for CPU dispatch (default 1024)\n"
         "  --tau-sort F         hybrid: min sortedness for CPU dispatch (default 0.90)\n"
         "  --sample-pairs N     hybrid: sortedness sample size (default 32)\n"
+        "  --force-gpu          hybrid: skip classifier, all queries -> GPU\n"
         "  --grid-strided       use grid-strided dispatch (default: persistent)\n"
         "  --steal-chunk N      persistent mode steal-batch size (default 8)\n"
         "  --grid-mul N         CTA-per-SM multiplier (default 2)\n"
@@ -363,6 +364,7 @@ int main(int argc, char** argv) {
         else if (s == "--tau-n-min"    && i + 1 < argc) hy_opt.tau_n_min  = std::atoi(argv[++i]);
         else if (s == "--tau-sort"     && i + 1 < argc) hy_opt.tau_sort   = std::atof(argv[++i]);
         else if (s == "--sample-pairs" && i + 1 < argc) hy_opt.sample_pairs = std::atoi(argv[++i]);
+        else if (s == "--force-gpu")                    hy_opt.force_gpu = true;
         else if (s == "--grid-strided")                 gpu_opt.use_grid_strided = true;
         else if (s == "--steal-chunk"  && i + 1 < argc) gpu_opt.steal_chunk     = std::atoi(argv[++i]);
         else if (s == "--grid-mul"     && i + 1 < argc) gpu_opt.grid_multiplier = std::atoi(argv[++i]);

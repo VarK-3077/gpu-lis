@@ -93,14 +93,16 @@ void run_batch_hybrid(const val_t*              h_data,
     auto cls0 = std::chrono::steady_clock::now();
     sc.to_cpu.assign(num_queries, 0);
 
-    pool->parallel_for(num_queries, [&](std::size_t q) {
-        const BatchQuery& qd = h_queries[q];
-        if (qd.n < opt.tau_n_min) return;        // keep on GPU
-        std::mt19937_64 rng(0xC0FFEEULL ^ static_cast<uint64_t>(q));
-        float s = sortedness_sample(h_data + qd.offset, qd.n,
-                                    opt.sample_pairs, rng);
-        if (s >= opt.tau_sort) sc.to_cpu[q] = 1;
-    });
+    if (!opt.force_gpu) {
+        pool->parallel_for(num_queries, [&](std::size_t q) {
+            const BatchQuery& qd = h_queries[q];
+            if (qd.n < opt.tau_n_min) return;        // keep on GPU
+            std::mt19937_64 rng(0xC0FFEEULL ^ static_cast<uint64_t>(q));
+            float s = sortedness_sample(h_data + qd.offset, qd.n,
+                                        opt.sample_pairs, rng);
+            if (s >= opt.tau_sort) sc.to_cpu[q] = 1;
+        });
+    }
 
     auto part0 = std::chrono::steady_clock::now();
     sc.cpu_ids.clear();
