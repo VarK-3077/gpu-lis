@@ -230,6 +230,7 @@ int main(int argc, char** argv) {
     std::string veb_bin;
     std::string tmpdir     = "/tmp";
     bool        do_seq     = false;
+    bool        skip_nofb  = false;   // caller's choice; default: run nofb
     GpuOptions  opt;
 
     for (int i = 1; i < argc; ++i) {
@@ -264,6 +265,7 @@ int main(int argc, char** argv) {
         else if (s == "--veb-bin" && i + 1 < argc) veb_bin = argv[++i];
         else if (s == "--tmpdir"  && i + 1 < argc) tmpdir  = argv[++i];
         else if (s == "--seq")                     do_seq  = true;
+        else if (s == "--skip-nofb")               skip_nofb = true;
         else if (s == "-h" || s == "--help") { usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown arg: %s\n", s.c_str()); return 1; }
     }
@@ -274,20 +276,14 @@ int main(int argc, char** argv) {
     std::vector<rank_t> dp_gpu;
     RunResult           rg = time_gpu(input, opt, repeats, dp_gpu);
 
-    // Run the no-fallback variant whenever it would finish in a reasonable
-    // time. The pathological cells are sorted / near-sorted: there k ≈ n,
-    // and full-GPU runs n rounds × O(n) per round, taking days at n=1e8+.
-    // We skip nofb only when fallback fired AND the LIS length is huge
-    // (k > 100K is the empirical threshold where round count × per-round
-    // cost makes nofb impractical). Random and bounded-range cells have
-    // k < 100K and run cleanly even when fallback fired in the +fb run.
+    // No-fallback (raw GPU) run. By default we always run it; for
+    // sorted / near patterns at large n this would grind k≈n rounds, so
+    // the script should pass --skip-nofb on those cells.
     GpuOptions opt_nofb = opt;
     opt_nofb.enable_fallback = false;
     std::vector<rank_t> dp_gpu_nofb;
     RunResult           rg_nofb{};
-    constexpr int       NOFB_K_CAP = 100000;
-    bool                ran_nofb =
-        !(rg.st_best.n_fallback > 0 && rg.k > NOFB_K_CAP);
+    bool                ran_nofb = !skip_nofb;
     if (ran_nofb) {
         rg_nofb = time_gpu(input, opt_nofb, repeats, dp_gpu_nofb);
     }
