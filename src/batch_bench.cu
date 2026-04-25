@@ -171,6 +171,42 @@ static Batch build_batch_mixed(size_t Q, int n,
     return b;
 }
 
+// Per-query random-mix batch. Each query independently samples its
+// pattern from `mix` (interpreted as a categorical distribution) — no
+// fixed bucket assignment. Closer to how real workloads vary across
+// queries: every query has its own independent pattern draw.
+static Batch build_batch_random_mix(size_t Q, int n,
+                                    const std::vector<std::pair<Pattern,double>>& mix,
+                                    int k_target, uint64_t base_seed) {
+    Batch b;
+    const int padded_n = pad4(n);
+    b.data.assign(Q * padded_n, 0);
+    b.dp.assign(Q * n, 0);
+    b.k.assign(Q, 0);
+    b.queries.resize(Q);
+
+    // Build cumulative weights for sampling.
+    std::vector<double> cum(mix.size());
+    double s = 0;
+    for (size_t i = 0; i < mix.size(); ++i) { s += mix[i].second; cum[i] = s; }
+    if (s <= 0) { std::fprintf(stderr, "mix has zero total weight\n"); std::exit(1); }
+
+    std::mt19937_64 rng(base_seed ^ 0xCAFEFACEULL);
+    for (size_t q = 0; q < Q; ++q) {
+        // Roll pattern for this query.
+        double r = static_cast<double>(rng() & 0xFFFFFFFFULL) / 4294967296.0 * s;
+        Pattern p = mix.back().first;
+        for (size_t i = 0; i < mix.size(); ++i) {
+            if (r < cum[i]) { p = mix[i].first; break; }
+        }
+        int off    = static_cast<int>(q * padded_n);
+        int dp_off = static_cast<int>(q * n);
+        b.queries[q] = {off, n, dp_off};
+        gen_one_query(b.data.data() + off, n, p, k_target, base_seed ^ q);
+    }
+    return b;
+}
+
 // Parses "rand:0.5,sorted:0.5" form into a vector of (Pattern, fraction).
 // Unrecognised pattern names abort. Fractions don't have to sum to 1; the
 // builder normalises.
@@ -255,6 +291,7 @@ static void usage(const char* prog) {
         "  --sample-pairs N     hybrid: sortedness sample size (default 32)\n"
         "  --force-gpu          hybrid: skip classifier, all queries -> GPU\n"
         "  --mix \"P1:F1,P2:F2\"  mixed-pattern batch (e.g. \"random:0.5,sorted:0.5\")\n"
+        "  --random-mix         draw each query's pattern independently from --mix distribution\n"
         "  --grid-strided       use grid-strided dispatch (default: persistent)\n"
         "  --steal-chunk N      persistent mode steal-batch size (default 8)\n"
         "  --grid-mul N         CTA-per-SM multiplier (default 2)\n"
@@ -406,6 +443,7 @@ int main(int argc, char** argv) {
     BatchGpuOptions    gpu_opt;
     BatchHybridOptions hy_opt;  // defaults per batch_hybrid.h
     std::string mix_spec;       // when set, queries follow this mix instead of single `p`
+    bool        random_mix = false;  // per-query independent draw vs fixed bucket counts
 
     for (int i = 1; i < argc; ++i) {
         std::string s = argv[i];
@@ -442,6 +480,7 @@ int main(int argc, char** argv) {
         else if (s == "--sample-pairs" && i + 1 < argc) hy_opt.sample_pairs = std::atoi(argv[++i]);
         else if (s == "--force-gpu")                    hy_opt.force_gpu = true;
         else if (s == "--mix" && i + 1 < argc)          mix_spec = argv[++i];
+        else if (s == "--random-mix")                   random_mix = true;
         else if (s == "--grid-strided")                 gpu_opt.use_grid_strided = true;
         else if (s == "--steal-chunk"  && i + 1 < argc) gpu_opt.steal_chunk     = std::atoi(argv[++i]);
         else if (s == "--grid-mul"     && i + 1 < argc) gpu_opt.grid_multiplier = std::atoi(argv[++i]);
@@ -476,7 +515,9 @@ int main(int argc, char** argv) {
     Batch b;
     if (!mix_spec.empty()) {
         auto mix = parse_mix_spec(mix_spec);
-        b = build_batch_mixed(Q, n, mix, k_target, seed);
+        b = random_mix
+              ? build_batch_random_mix(Q, n, mix, k_target, seed)
+              : build_batch_mixed(Q, n, mix, k_target, seed);
     } else {
         b = build_batch(Q, n, p, k_target, seed);
     }
