@@ -32,6 +32,15 @@ void PersistentPool::parallel_for(std::size_t n,
     Job job;
     job.next.store(0, std::memory_order_relaxed);
     job.end = n;
+    // Auto chunk: aim for ~32 chunks per worker, drops atomic contention
+    // ~32× without losing load-balance for skewed work.
+    {
+        std::size_t W = workers_.size();
+        std::size_t target_chunks = W * 32;
+        std::size_t c = (n + target_chunks - 1) / target_chunks;
+        if (c < 1) c = 1;
+        job.chunk = c;
+    }
     job.fn  = std::move(fn);
 
     {
@@ -61,11 +70,14 @@ void PersistentPool::worker_loop() {
             job       = job_;
         }
 
-        // Work-stealing loop — each worker peels off indices atomically.
+        // Work-stealing loop — each worker peels off a chunk atomically.
         for (;;) {
-            std::size_t i = job->next.fetch_add(1, std::memory_order_relaxed);
-            if (i >= job->end) break;
-            job->fn(i);
+            std::size_t start = job->next.fetch_add(
+                job->chunk, std::memory_order_relaxed);
+            if (start >= job->end) break;
+            std::size_t end = start + job->chunk;
+            if (end > job->end) end = job->end;
+            for (std::size_t i = start; i < end; ++i) job->fn(i);
         }
 
         {

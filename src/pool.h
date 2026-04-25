@@ -34,6 +34,7 @@ private:
     struct Job {
         std::atomic<std::size_t>          next{0};
         std::size_t                       end{0};
+        std::size_t                       chunk{1};   // indices fetched per atomic
         std::function<void(std::size_t)>  fn;
     };
 
