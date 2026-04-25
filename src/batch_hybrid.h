@@ -12,7 +12,9 @@ struct BatchHybridOptions {
     int   tau_n_min       = 1024;
     float tau_sort        = 0.90f;
     // Number of random pairs sampled per query to estimate sortedness.
-    int   sample_pairs    = 32;
+    // 8 is plenty to separate random (~0.5 ± 0.18) from sorted (~1.0) at
+    // the 0.9 tau threshold; classifier cost was dominating at Q=10^6+.
+    int   sample_pairs    = 8;
 
     // If true, skip the classifier entirely and send every query to GPU.
     // Useful for probing raw GPU throughput on cells where the classifier
