@@ -321,7 +321,7 @@ size_t calWeight(sequence<data_type> &initialArray, sequence<size_t> &weightArra
 size_t runWeightedParallel(sequence<data_type> &initialArray, sequence<size_t> weightArray, size_t size, size_t gra=DEPTH_GRANULARITY){
   sequence<data_type> nodeArray;
   sequence<size_t> rankArray(size);
-
+  
   t_buildTree.start();
   size_t depth = buildTree(nodeArray, initialArray, size);
   size_t internalEnd = pow(2, depth) - 2;
@@ -330,7 +330,7 @@ size_t runWeightedParallel(sequence<data_type> &initialArray, sequence<size_t> w
   if(depth>gra) res = pow(2,depth-gra) -1;
   nodeArray[0] = buildMinTree(nodeArray, 0, secondLastEnd, res);
   t_buildTree.stop();
-
+  
   size_t rounds = 0;
   while(nodeArray[0]!=ULLONG_MAX){
     t_findPivot.start();
@@ -338,19 +338,6 @@ size_t runWeightedParallel(sequence<data_type> &initialArray, sequence<size_t> w
     t_findPivot.stop();
     rounds++;
   }
-  t_handleWeight.start();
-  size_t ans = calWeight(initialArray, weightArray, rankArray, size, rounds);
-  t_handleWeight.stop();
-  return ans;
-}
-
-// Hybrid entry: skip the parlay tournament-tree rank computation and use a
-// pre-computed rankArray (from our GPU phase 1). Only runs phase 2.
-size_t runWeightedParallelExternalRank(sequence<data_type> &initialArray,
-                                       sequence<size_t> weightArray,
-                                       sequence<size_t> &rankArray,
-                                       size_t size,
-                                       size_t rounds){
   t_handleWeight.start();
   size_t ans = calWeight(initialArray, weightArray, rankArray, size, rounds);
   t_handleWeight.stop();
@@ -556,16 +543,14 @@ int main(int argc, char* argv[]){
   
   ifstream infile;
   string ofs;
-  string rank_file;             // when set, skip phase 1 and read ranks here
-  string weight_file;           // separate weights file for hybrid mode
-
+  
   bool gval1=false,gval2=false;
   bool gval3=false;
   bool weighted=false, seq=false;
   Pattern pat = rando;
   size_t offset=10;
   char c;
-  while ((c = getopt(argc, argv, "i:a:u:e:r:a:l:g:p:o:wsR:W:")) != -1) {
+  while ((c = getopt(argc, argv, "i:a:u:e:r:a:l:g:p:o:ws")) != -1) {
     switch (c) {
       case 'i':
         infile.open(optarg, ifstream::in);
@@ -619,12 +604,6 @@ int main(int argc, char* argv[]){
           exit(EXIT_FAILURE);
         }
         break;
-      case 'R':
-        rank_file = optarg;
-        break;
-      case 'W':
-        weight_file = optarg;
-        break;
       default:
         fprintf(stderr, "Error: Unknown option %c\n", optopt);
           exit(EXIT_FAILURE);
@@ -646,45 +625,10 @@ int main(int argc, char* argv[]){
     sequence<size_t> weightArray(ARRAY_SIZE);
     if(gval2){
       initializeRandomWeight(weightArray, ARRAY_SIZE, WEIGHT_LIMIT, 0.001);
-    }else if(!weight_file.empty()){
-      ifstream wf(weight_file);
-      if(!wf.is_open()){ cerr<<"Could not open weight file "<<weight_file<<endl; return 1; }
-      for(size_t i=0; i<ARRAY_SIZE; ++i) wf>>weightArray[i];
     }else{
       for(size_t i=0; i<ARRAY_SIZE; ++i)
         infile>>weightArray[i];
     }
-
-    // Hybrid path: load externally-computed rankArray (e.g., from our GPU
-    // phase 1) and skip the parlay tournament-tree rank computation.
-    if(!rank_file.empty()){
-      sequence<size_t> rankArray(ARRAY_SIZE);
-      // bench_lis writes ranks as int32 (rank_t). Read raw, widen to size_t.
-      FILE* fp = fopen(rank_file.c_str(), "rb");
-      if(!fp){ cerr<<"Could not open rank file "<<rank_file<<endl; return 1; }
-      vector<int32_t> raw(ARRAY_SIZE);
-      size_t got = fread(raw.data(), sizeof(int32_t), ARRAY_SIZE, fp);
-      fclose(fp);
-      if(got != ARRAY_SIZE){ cerr<<"rank file short: got "<<got<<" want "<<ARRAY_SIZE<<endl; return 1; }
-      // Our GPU phase 1 emits ranks in [1..k]; calWeight's findPivot loop
-      // uses 0-based ranks in [0..k-1], so shift down by 1 to match.
-      size_t rounds = 0;
-      for(size_t i=0; i<ARRAY_SIZE; ++i){
-        rankArray[i] = (size_t)(raw[i] - 1);
-        if(rankArray[i] + 1 > rounds) rounds = rankArray[i] + 1;
-      }
-      t_para.reset();
-      t_para.start();
-      for(int i=0;i<ROUND;++i){
-        runWeightedParallelExternalRank(initialArray, weightArray, rankArray, ARRAY_SIZE, rounds);
-      }
-      t_para.stop();
-      // First call to populate ans
-      size_t ans = runWeightedParallelExternalRank(initialArray, weightArray, rankArray, ARRAY_SIZE, rounds);
-      cout<< ans <<"\t"<<t_para.get_total()/ROUND<<"\t(hybrid: ext-rank phase 2 only)"<<endl;
-      return 0;
-    }
-
     run_final_weighted(ROUND, initialArray, weightArray, ARRAY_SIZE, DEPTH_GRANULARITY, seq);
     if(gval3){
       ofstream myfile(ofs, std::ofstream::out);
