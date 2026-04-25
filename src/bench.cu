@@ -278,14 +278,20 @@ int main(int argc, char** argv) {
     std::vector<rank_t> dp_gpu;
     RunResult           rg = time_gpu(input, opt, repeats, dp_gpu);
 
-    // Skip the no-fallback variant when the fallback-enabled run actually
-    // fell back. For sorted/near at large n this would otherwise grind
-    // ~n rounds × O(n_active) per round → effectively forever.
+    // Run the no-fallback variant whenever it would finish in a reasonable
+    // time. The pathological cells are sorted / near-sorted: there k ≈ n,
+    // and full-GPU runs n rounds × O(n) per round, taking days at n=1e8+.
+    // We skip nofb only when fallback fired AND the LIS length is huge
+    // (k > 100K is the empirical threshold where round count × per-round
+    // cost makes nofb impractical). Random and bounded-range cells have
+    // k < 100K and run cleanly even when fallback fired in the +fb run.
     GpuOptions opt_nofb = opt;
     opt_nofb.enable_fallback = false;
     std::vector<rank_t> dp_gpu_nofb;
     RunResult           rg_nofb{};
-    bool                ran_nofb = (rg.st_best.n_fallback == 0);
+    constexpr int       NOFB_K_CAP = 100000;
+    bool                ran_nofb =
+        !(rg.st_best.n_fallback > 0 && rg.k > NOFB_K_CAP);
     if (ran_nofb) {
         rg_nofb = time_gpu(input, opt_nofb, repeats, dp_gpu_nofb);
     }
