@@ -230,6 +230,8 @@ int main(int argc, char** argv) {
     std::string veb_bin;
     std::string tmpdir     = "/tmp";
     bool        do_seq     = false;
+    std::string dump_rank_path;
+    std::string dump_input_path;
     GpuOptions  opt;
 
     for (int i = 1; i < argc; ++i) {
@@ -264,6 +266,8 @@ int main(int argc, char** argv) {
         else if (s == "--veb-bin" && i + 1 < argc) veb_bin = argv[++i];
         else if (s == "--tmpdir"  && i + 1 < argc) tmpdir  = argv[++i];
         else if (s == "--seq")                     do_seq  = true;
+        else if (s == "--dump-rank"  && i + 1 < argc) dump_rank_path  = argv[++i];
+        else if (s == "--dump-input" && i + 1 < argc) dump_input_path = argv[++i];
         else if (s == "-h" || s == "--help") { usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown arg: %s\n", s.c_str()); return 1; }
     }
@@ -295,6 +299,24 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "WARN: vEB k=%d does not match GPU k=%d for n=%zu p=%s\n",
                      veb.k, rg.k, n, pname(p));
+    }
+
+    // Optional dumps for the W-LIS hybrid (our GPU phase 1 + Gu et al
+    // phase 2). dp_gpu_nofb holds the rank for every input position when
+    // fallback is disabled — exactly what their `calWeight` consumes.
+    if (!dump_rank_path.empty()) {
+        FILE* fp = std::fopen(dump_rank_path.c_str(), "wb");
+        if (!fp) { std::fprintf(stderr, "could not open %s\n", dump_rank_path.c_str()); return 1; }
+        std::fwrite(dp_gpu_nofb.data(), sizeof(rank_t), n, fp);
+        std::fclose(fp);
+    }
+    if (!dump_input_path.empty()) {
+        // One value per line, matching the format their `weighted_lis -i`
+        // expects, so we can reuse the same input across both pipelines.
+        FILE* fp = std::fopen(dump_input_path.c_str(), "w");
+        if (!fp) { std::fprintf(stderr, "could not open %s\n", dump_input_path.c_str()); return 1; }
+        for (val_t v : input) std::fprintf(fp, "%lld\n", (long long)v);
+        std::fclose(fp);
     }
 
     // Sequential patience-sort baseline (same input as GPU and vEB).
