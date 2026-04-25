@@ -128,6 +128,80 @@ static Batch build_batch(size_t Q, int n, Pattern p, int k_target,
     return b;
 }
 
+// Mixed-pattern batch. `mix` is a list of (pattern, fraction) pairs whose
+// fractions sum to 1.0; this function deterministically assigns each query
+// a pattern according to those fractions (round-robin within each fraction
+// bucket so the per-batch composition is exact, not statistical). The whole
+// point is to exercise the dispatcher on a workload that has BOTH types —
+// pure-CPU then suffers on the random portion, pure-GPU suffers on the
+// sorted portion, and hybrid gets to win by routing per query.
+static Batch build_batch_mixed(size_t Q, int n,
+                               const std::vector<std::pair<Pattern,double>>& mix,
+                               int k_target, uint64_t base_seed) {
+    Batch b;
+    const int padded_n = pad4(n);
+    b.data.assign(Q * padded_n, 0);
+    b.dp.assign(Q * n, 0);
+    b.k.assign(Q, 0);
+    b.queries.resize(Q);
+
+    // Compute counts per pattern (largest-remainder rounding so the total
+    // matches Q exactly).
+    std::vector<size_t> counts(mix.size(), 0);
+    double frac_sum = 0;
+    for (auto& [_, f] : mix) frac_sum += f;
+    size_t assigned = 0;
+    for (size_t i = 0; i < mix.size(); ++i) {
+        counts[i] = static_cast<size_t>(mix[i].second / frac_sum * Q);
+        assigned += counts[i];
+    }
+    // Largest-remainder: top up the deficit on the first bucket.
+    if (assigned < Q) counts[0] += (Q - assigned);
+
+    size_t q = 0;
+    for (size_t mi = 0; mi < mix.size(); ++mi) {
+        Pattern p = mix[mi].first;
+        for (size_t cc = 0; cc < counts[mi]; ++cc, ++q) {
+            int off    = static_cast<int>(q * padded_n);
+            int dp_off = static_cast<int>(q * n);
+            b.queries[q] = {off, n, dp_off};
+            gen_one_query(b.data.data() + off, n, p, k_target, base_seed ^ q);
+        }
+    }
+    return b;
+}
+
+// Parses "rand:0.5,sorted:0.5" form into a vector of (Pattern, fraction).
+// Unrecognised pattern names abort. Fractions don't have to sum to 1; the
+// builder normalises.
+static std::vector<std::pair<Pattern, double>>
+parse_mix_spec(const std::string& spec) {
+    std::vector<std::pair<Pattern, double>> out;
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        size_t comma = spec.find(',', pos);
+        std::string tok = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        size_t colon = tok.find(':');
+        if (colon == std::string::npos) {
+            std::fprintf(stderr, "bad mix spec '%s' (need NAME:FRACTION)\n", tok.c_str());
+            std::exit(1);
+        }
+        std::string name = tok.substr(0, colon);
+        double frac = std::atof(tok.substr(colon + 1).c_str());
+        Pattern p;
+        if      (name == "random" || name == "rand") p = Pattern::Random;
+        else if (name == "reverse" || name == "rev") p = Pattern::Reverse;
+        else if (name == "sorted")                   p = Pattern::Sorted;
+        else if (name == "near")                     p = Pattern::NearlySorted;
+        else if (name == "range")                    p = Pattern::RangeK;
+        else { std::fprintf(stderr, "unknown pattern in mix: %s\n", name.c_str()); std::exit(1); }
+        out.push_back({p, frac});
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return out;
+}
+
 // Tier-1 verify: full dp compare per query against compute_lis_seq.
 static bool verify_tier1(const Batch& b) {
     int mismatches = 0;
@@ -180,6 +254,7 @@ static void usage(const char* prog) {
         "  --tau-sort F         hybrid: min sortedness for CPU dispatch (default 0.90)\n"
         "  --sample-pairs N     hybrid: sortedness sample size (default 32)\n"
         "  --force-gpu          hybrid: skip classifier, all queries -> GPU\n"
+        "  --mix \"P1:F1,P2:F2\"  mixed-pattern batch (e.g. \"random:0.5,sorted:0.5\")\n"
         "  --grid-strided       use grid-strided dispatch (default: persistent)\n"
         "  --steal-chunk N      persistent mode steal-batch size (default 8)\n"
         "  --grid-mul N         CTA-per-SM multiplier (default 2)\n"
@@ -330,6 +405,7 @@ int main(int argc, char** argv) {
     int      veb_repeats = 1;
     BatchGpuOptions    gpu_opt;
     BatchHybridOptions hy_opt;  // defaults per batch_hybrid.h
+    std::string mix_spec;       // when set, queries follow this mix instead of single `p`
 
     for (int i = 1; i < argc; ++i) {
         std::string s = argv[i];
@@ -365,6 +441,7 @@ int main(int argc, char** argv) {
         else if (s == "--tau-sort"     && i + 1 < argc) hy_opt.tau_sort   = std::atof(argv[++i]);
         else if (s == "--sample-pairs" && i + 1 < argc) hy_opt.sample_pairs = std::atoi(argv[++i]);
         else if (s == "--force-gpu")                    hy_opt.force_gpu = true;
+        else if (s == "--mix" && i + 1 < argc)          mix_spec = argv[++i];
         else if (s == "--grid-strided")                 gpu_opt.use_grid_strided = true;
         else if (s == "--steal-chunk"  && i + 1 < argc) gpu_opt.steal_chunk     = std::atoi(argv[++i]);
         else if (s == "--grid-mul"     && i + 1 < argc) gpu_opt.grid_multiplier = std::atoi(argv[++i]);
@@ -396,7 +473,13 @@ int main(int argc, char** argv) {
         (cfg == Config::Gpu || cfg == Config::Hybrid || cfg == Config::All);
     if (touches_gpu) warmup_gpu();
 
-    Batch b = build_batch(Q, n, p, k_target, seed);
+    Batch b;
+    if (!mix_spec.empty()) {
+        auto mix = parse_mix_spec(mix_spec);
+        b = build_batch_mixed(Q, n, mix, k_target, seed);
+    } else {
+        b = build_batch(Q, n, p, k_target, seed);
+    }
 
     auto print_line = [&](const char* label, double ms_total, double qps) {
         std::printf("  %-10s: ms_total=%8.3f   qps=%10.2f\n",
