@@ -34,22 +34,12 @@ struct LisCub {
     using BlockLoadT = cub::BlockLoad<val_t, BLOCK, ITEMS,
                                       cub::BLOCK_LOAD_WARP_TRANSPOSE>;
     using ScanVal    = cub::BlockScan<val_t, BLOCK, cub::BLOCK_SCAN_WARP_SCANS>;
-
-    // Warp-ballot scan replaces CUB's BlockScan::ExclusiveSum on binary
-    // keep flags. Storage: per-warp prefix + global total.
-    static constexpr int N_WARPS = BLOCK / 32;
-    static_assert(BLOCK % 32 == 0, "BLOCK must be a multiple of 32");
-    static_assert(N_WARPS <= 32,    "cross-warp shfl scan needs N_WARPS<=32");
-
-    struct WarpScanScratch {
-        int warp_prefix[N_WARPS];   // exclusive prefix of per-warp totals
-        int total;                  // grand total of keeps
-    };
+    using ScanInt    = cub::BlockScan<int,   BLOCK, cub::BLOCK_SCAN_WARP_SCANS>;
 
     union Temps {
         typename BlockLoadT::TempStorage load;
         typename ScanVal::TempStorage    scan_val;
-        WarpScanScratch                  warp_scan;
+        typename ScanInt::TempStorage    scan_int;
     };
 };
 
@@ -76,7 +66,7 @@ __device__ __forceinline__ void process_one_query(
 {
     using BlockLoadT = typename LisCub<BLOCK, ITEMS>::BlockLoadT;
     using ScanVal    = typename LisCub<BLOCK, ITEMS>::ScanVal;
-    constexpr int N_WARPS = LisCub<BLOCK, ITEMS>::N_WARPS;
+    using ScanInt    = typename LisCub<BLOCK, ITEMS>::ScanInt;
 
     // Padded-blocked shmem layout: stride = ITEMS+1 per thread. The extra
     // word skews bank assignment so that `s[tid*STRIDE + j]` for fixed j and
@@ -148,69 +138,10 @@ __device__ __forceinline__ void process_one_query(
             th_keep[j] = in_range && !is_r ? 1 : 0;
         }
 
-        // Exclusive-sum of binary keep flags via __ballot_sync + __popc.
-        // Cheaper than CUB's BlockScan<int> for binary input: a single
-        // ballot+popc replaces a full warp shuffle scan. Cross-warp prefix
-        // is a tiny shfl scan over N_WARPS values.
-        //
-        // For position (warp w, lane l, item j) the exclusive prefix is:
-        //     cross_warp_prefix[w]                      // keeps in warps 0..w-1
-        //   + Σ_{j'} popc(mask[j'] & lane_lt)           // warp w lanes 0..l-1, all items
-        //   + Σ_{j'<j} th_keep[j']                      // lane l items 0..j-1 (private)
+        // Exclusive-sum of keep flags -> scatter position for each survivor.
         int th_pos[ITEMS];
         int total_keep;
-        {
-            const int warp_id = tid >> 5;
-            const int lane_id = tid & 31;
-            const unsigned lane_lt = (1u << lane_id) - 1u;
-            auto& sc = cub_tmp.warp_scan;
-
-            // Per-(warp, item) ballot + lane positions; each lane in warp w
-            // accumulates the warp's total keeps as it goes.
-            int lane_pos[ITEMS];
-            int my_warp_total = 0;
-            #pragma unroll
-            for (int j = 0; j < ITEMS; ++j) {
-                unsigned mask  = __ballot_sync(0xffffffff, th_keep[j]);
-                lane_pos[j]    = __popc(mask & lane_lt);
-                my_warp_total += __popc(mask);
-            }
-            // One write per warp: the warp's total keeps.
-            if (lane_id == 0) sc.warp_prefix[warp_id] = my_warp_total;
-            __syncthreads();
-
-            // Single-warp exclusive prefix scan over N_WARPS values.
-            if (warp_id == 0) {
-                int v = (lane_id < N_WARPS) ? sc.warp_prefix[lane_id] : 0;
-                #pragma unroll
-                for (int off = 1; off < 32; off <<= 1) {
-                    int t = __shfl_up_sync(0xffffffff, v, off);
-                    if (lane_id >= off) v += t;
-                }
-                int total = __shfl_sync(0xffffffff, v, N_WARPS - 1);
-                int t = __shfl_up_sync(0xffffffff, v, 1);
-                int prefix = (lane_id == 0) ? 0 : t;
-                if (lane_id < N_WARPS) sc.warp_prefix[lane_id] = prefix;
-                if (lane_id == 0)      sc.total                = total;
-            }
-            __syncthreads();
-
-            int cwp = sc.warp_prefix[warp_id];
-            // intra_warp_pre_lane is constant in j: keeps from lanes 0..l-1
-            // across ALL items in this warp.
-            int intra_warp_pre_lane = 0;
-            #pragma unroll
-            for (int j = 0; j < ITEMS; ++j) intra_warp_pre_lane += lane_pos[j];
-
-            // intra_lane_pre_item runs over items 0..j-1 of this lane.
-            int local_pref = 0;
-            #pragma unroll
-            for (int j = 0; j < ITEMS; ++j) {
-                th_pos[j] = cwp + intra_warp_pre_lane + local_pref;
-                local_pref += th_keep[j];
-            }
-            total_keep = sc.total;
-        }
+        ScanInt(cub_tmp.scan_int).ExclusiveSum(th_keep, th_pos, total_keep);
         __syncthreads();
 
         // Scatter survivors to tmp buffer (predicated). Destination is a
